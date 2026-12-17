@@ -149,11 +149,32 @@ pub(crate) fn cheapest_in_route(
     customers: &[Customer],
     bound: f64,
 ) -> Option<(usize, f64)> {
-    let depot = 0;
     let load: i32 = route.iter().map(|&c| customers[c].demand()).sum();
     if load + customers[customer_id].demand() > capacity {
         return None;
     }
+    cheapest_position(
+        route,
+        limits,
+        kind,
+        customer_id,
+        distances,
+        customers,
+        bound,
+    )
+}
+
+/// [`cheapest_in_route`] for a route known to have room for the customer.
+pub(crate) fn cheapest_position(
+    route: &[usize],
+    limits: &RouteLimits,
+    kind: InstanceKind,
+    customer_id: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    bound: f64,
+) -> Option<(usize, f64)> {
+    let depot = 0;
     let mut best_cost = bound;
     let mut best_pos = None;
     if kind.soft {

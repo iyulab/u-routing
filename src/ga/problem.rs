@@ -329,7 +329,7 @@ impl GaProblem for RoutingGaProblem {
         self.mutate_within(individual, rng, &Deadline::start(None));
     }
 
-    /// The local search of the education stops at `deadline` (see [`educate`]).
+    /// The local search of the education stops at `deadline` (see `educate`).
     fn mutate_within<R: Rng>(&self, individual: &mut GiantTour, rng: &mut R, deadline: &Deadline) {
         if individual.len() < 2 {
             return;

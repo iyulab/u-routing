@@ -17,7 +17,7 @@ use u_metaheur::Deadline;
 
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{effective_cost, route_feasible, RouteLimits};
-use crate::fleet::{cheapest_in_route, InstanceKind};
+use crate::fleet::{cheapest_position, InstanceKind};
 use crate::models::Customer;
 
 use super::solution_repr::RoutingSolution;
@@ -35,11 +35,19 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    /// The cheapest position of `customer_id` in `route`, as `(position, cost_increase)`.
-    fn in_route(&self, route: &[usize], customer_id: usize) -> Option<(usize, f64)> {
-        cheapest_in_route(
+    /// What the customers of `route` ask for together.
+    fn load(&self, route: &[usize]) -> i32 {
+        route.iter().map(|&c| self.customers[c].demand()).sum()
+    }
+
+    /// The cheapest position of `customer_id` in `route`, which carries `load`, as
+    /// `(position, cost_increase)`.
+    fn in_route(&self, route: &[usize], load: i32, customer_id: usize) -> Option<(usize, f64)> {
+        if load + self.customers[customer_id].demand() > self.capacity {
+            return None;
+        }
+        cheapest_position(
             route,
-            self.capacity,
             self.limits,
             self.kind,
             customer_id,
@@ -92,37 +100,102 @@ impl Context<'_> {
 /// Placing a customer changes one route, so only that route's column is computed again: a
 /// repair that re-priced every route for every customer after each placement spent most of its
 /// time on routes that had not changed (O(u²·n) for `u` customers over `n`, now O(u·n + u²·L)
-/// with `L` the length of a route).
+/// with `L` the length of a route). What each customer's `k` cheapest choices are is kept the same
+/// way: reading them from the whole row before every placement costs more than the pricing itself
+/// once a plan has many routes.
 struct Pending {
     ids: Vec<usize>,
     /// `table[u][r]`: the cheapest `(position, cost_increase)` of `ids[u]` in route `r`.
     table: Vec<Vec<Option<(usize, f64)>>>,
     /// `fresh[u]`: what a route of its own costs `ids[u]`.
     fresh: Vec<Option<f64>>,
+    /// `leading[u]`: the `k` cheapest choices of `ids[u]` -- an existing route or
+    /// [`NEW_ROUTE`] -- by cost, equal costs by route (a new route last).
+    leading: Vec<Vec<Choice>>,
+    /// How many choices `leading` keeps per customer.
+    k: usize,
+}
+
+/// One way to place a customer: the route ([`NEW_ROUTE`] for one of its own), the position in it
+/// and what it costs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Choice {
+    route: usize,
+    pos: usize,
+    cost: f64,
+}
+
+impl Choice {
+    /// Whether this one ranks ahead of `other`: cheaper, or as cheap on an earlier route.
+    fn before(&self, other: &Self) -> bool {
+        self.cost < other.cost || (self.cost == other.cost && self.route < other.route)
+    }
+}
+
+/// Puts `choice` in its place among `leading`, which holds at most `k` and stays in order.
+fn rank(leading: &mut Vec<Choice>, choice: Choice, k: usize) {
+    if leading.len() == k && leading.last().is_some_and(|last| !choice.before(last)) {
+        return;
+    }
+    let at = leading.partition_point(|held| held.before(&choice));
+    leading.insert(at, choice);
+    leading.truncate(k);
+}
+
+/// The `k` cheapest choices of one customer, read from its whole row.
+fn leading_choices(row: &[Option<(usize, f64)>], fresh: Option<f64>, k: usize) -> Vec<Choice> {
+    let mut leading = Vec::new();
+    for (route, entry) in row.iter().enumerate() {
+        if let Some((pos, cost)) = *entry {
+            rank(&mut leading, Choice { route, pos, cost }, k);
+        }
+    }
+    if let Some(cost) = fresh {
+        let choice = Choice {
+            route: NEW_ROUTE,
+            pos: 0,
+            cost,
+        };
+        rank(&mut leading, choice, k);
+    }
+    leading
 }
 
 impl Pending {
-    /// Prices every customer of `ids` against `routes`; `None` when `deadline` passes first.
+    /// Prices every customer of `ids` against `routes`, keeping the `k` cheapest choices of each;
+    /// `None` when `deadline` passes first.
     fn new(
         ids: Vec<usize>,
+        k: usize,
         routes: &[Vec<usize>],
         cx: &Context<'_>,
         deadline: &Deadline,
     ) -> Option<Self> {
         let mut table = Vec::with_capacity(ids.len());
         let mut fresh = Vec::with_capacity(ids.len());
+        let mut leading = Vec::with_capacity(ids.len());
+        let loads: Vec<i32> = routes.iter().map(|r| cx.load(r)).collect();
         for &cid in &ids {
             if deadline.passed() {
                 return None;
             }
-            table.push(routes.iter().map(|r| cx.in_route(r, cid)).collect());
-            fresh.push(cx.new_route_cost(cid));
+            let row: Vec<_> = routes
+                .iter()
+                .zip(&loads)
+                .map(|(r, &load)| cx.in_route(r, load, cid))
+                .collect();
+            let alone = cx.new_route_cost(cid);
+            leading.push(leading_choices(&row, alone, k));
+            table.push(row);
+            fresh.push(alone);
         }
-        Some(Self { ids, table, fresh })
-    }
-
-    fn len(&self) -> usize {
-        self.ids.len()
+        Some(Self {
+            ids,
+            table,
+            fresh,
+            leading,
+            k,
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -133,6 +206,7 @@ impl Pending {
     fn remove(&mut self, u: usize) -> usize {
         self.table.remove(u);
         self.fresh.remove(u);
+        self.leading.remove(u);
         self.ids.remove(u)
     }
 
@@ -145,32 +219,30 @@ impl Pending {
         cx: &Context<'_>,
         deadline: &Deadline,
     ) -> bool {
+        let load = cx.load(route);
         for u in 0..self.ids.len() {
             if deadline.passed() {
                 return false;
             }
-            let entry = cx.in_route(route, self.ids[u]);
+            let entry = cx.in_route(route, load, self.ids[u]);
             if r < self.table[u].len() {
                 self.table[u][r] = entry;
             } else {
                 self.table[u].push(entry);
             }
-        }
-        true
-    }
-
-    /// The cheapest existing route for customer `u` as `(route, position, cost)`: the least cost,
-    /// the first route among equals.
-    fn cheapest(&self, u: usize) -> Option<(usize, usize, f64)> {
-        let mut best: Option<(usize, usize, f64)> = None;
-        for (ri, entry) in self.table[u].iter().enumerate() {
-            if let Some((pos, cost)) = *entry {
-                if best.is_none_or(|b| cost < b.2) {
-                    best = Some((ri, pos, cost));
-                }
+            if self.leading[u].iter().any(|held| held.route == r) {
+                // A choice that led has changed: one that did not lead may now.
+                self.leading[u] = leading_choices(&self.table[u], self.fresh[u], self.k);
+            } else if let Some((pos, cost)) = entry {
+                let choice = Choice {
+                    route: r,
+                    pos,
+                    cost,
+                };
+                rank(&mut self.leading[u], choice, self.k);
             }
         }
-        best
+        true
     }
 }
 
@@ -269,7 +341,7 @@ impl RepairOperator<RoutingSolution> for GreedyInsertion {
             kind: self.kind,
             route_cost: self.route_cost,
         };
-        let mut pending = Pending::new(unassigned, sol.routes(), &cx, deadline)?;
+        let mut pending = Pending::new(unassigned, 1, sol.routes(), &cx, deadline)?;
 
         while !pending.is_empty() {
             if deadline.passed() {
@@ -282,23 +354,14 @@ impl RepairOperator<RoutingSolution> for GreedyInsertion {
             let mut best_cost = f64::INFINITY;
             let mut found = false;
 
-            for u in 0..pending.len() {
-                if let Some((ri, pos, cost)) = pending.cheapest(u) {
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_cust_idx = u;
-                        best_route = ri;
-                        best_pos = pos;
-                        found = true;
-                    }
-                }
+            for (u, costs) in pending.leading.iter().enumerate() {
                 // A route of its own is a candidate at its price.
-                if let Some(cost) = pending.fresh[u] {
-                    if cost < best_cost {
-                        best_cost = cost;
+                if let Some(choice) = costs.first() {
+                    if choice.cost < best_cost {
+                        best_cost = choice.cost;
                         best_cust_idx = u;
-                        best_route = NEW_ROUTE;
-                        best_pos = 0;
+                        best_route = choice.route;
+                        best_pos = choice.pos;
                         found = true;
                     }
                 }
@@ -428,7 +491,7 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
             kind: self.kind,
             route_cost: self.route_cost,
         };
-        let mut pending = Pending::new(unassigned, sol.routes(), &cx, deadline)?;
+        let mut pending = Pending::new(unassigned, self.k, sol.routes(), &cx, deadline)?;
 
         while !pending.is_empty() {
             if deadline.passed() {
@@ -440,34 +503,19 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
             let mut best_pos = 0;
             let mut found = false;
 
-            for u in 0..pending.len() {
-                // Insertion costs of the customer across the routes, and a route of its own as
-                // one more alternative at its price; cheapest first (equal costs keep the route
-                // order).
-                let mut costs: Vec<(usize, usize, f64)> = pending.table[u]
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ri, entry)| entry.map(|(pos, cost)| (ri, pos, cost)))
-                    .collect();
-                if let Some(cost) = pending.fresh[u] {
-                    costs.push((NEW_ROUTE, 0, cost));
-                }
-                costs.sort_by(|a, b| {
-                    a.2.partial_cmp(&b.2)
-                        .expect("insertion costs should not be NaN")
-                });
-
+            for (u, costs) in pending.leading.iter().enumerate() {
+                // The customer's cheapest choices, a route of its own among them at its price.
                 if costs.is_empty() {
                     continue;
                 }
 
-                let best_cost = costs[0].2;
+                let best_cost = costs[0].cost;
                 // Regret = sum of differences between k-th best and best
                 let regret: f64 = costs
                     .iter()
                     .skip(1)
                     .take(self.k - 1)
-                    .map(|c| c.2 - best_cost)
+                    .map(|c| c.cost - best_cost)
                     .sum();
 
                 // If fewer than k routes available, use large regret (prioritize)
@@ -477,11 +525,11 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
                     regret
                 };
 
-                if regret > best_regret || (regret == best_regret && best_cost < costs[0].2) {
+                if regret > best_regret {
                     best_regret = regret;
                     best_cust_idx = u;
-                    best_route = costs[0].0;
-                    best_pos = costs[0].1;
+                    best_route = costs[0].route;
+                    best_pos = costs[0].pos;
                     found = true;
                 }
             }
@@ -553,6 +601,76 @@ mod tests {
         ];
         let dm = DistanceMatrix::from_customers(&customers);
         (customers, dm)
+    }
+
+    /// Through a whole repair, the choices kept per customer are the first `k` of its row read
+    /// and sorted afresh -- equal costs by route, a route of its own last -- whichever route
+    /// changed and whatever its new price.
+    #[test]
+    fn the_leading_choices_are_the_first_of_the_sorted_row() {
+        use rand::RngExt;
+        let mut rng = u_numflow::random::create_rng(7);
+        let mut ties = 0;
+        for round in 0..60 {
+            let n = 24;
+            // A coarse grid, so that equal costs occur.
+            let mut customers = vec![Customer::depot(0.0, 0.0)];
+            for id in 1..=n {
+                let (x, y) = (rng.random_range(0..5u32), rng.random_range(0..5u32));
+                let demand = rng.random_range(1..9u32) as i32;
+                customers.push(Customer::new(id, x as f64, y as f64, demand, 0.0));
+            }
+            let dm = DistanceMatrix::from_customers(&customers);
+            let cx = Context {
+                distances: &dm,
+                customers: &customers,
+                capacity: 20,
+                limits: &RouteLimits::NONE,
+                kind: InstanceKind::of(&customers, &RouteLimits::NONE),
+                route_cost: if round % 2 == 0 { 0.0 } else { 3.0 },
+            };
+            let mut routes: Vec<Vec<usize>> = (0..6).map(|r| vec![2 * r + 1, 2 * r + 2]).collect();
+            let k = 1 + round % 4;
+            let deadline = Deadline::start(None);
+            let mut pending =
+                Pending::new((13..=n).collect(), k, &routes, &cx, &deadline).expect("no deadline");
+            while !pending.is_empty() {
+                for u in 0..pending.ids.len() {
+                    let cid = pending.ids[u];
+                    let mut row: Vec<(f64, usize, usize)> = routes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(r, route)| {
+                            let (pos, cost) = cx.in_route(route, cx.load(route), cid)?;
+                            Some((cost, r, pos))
+                        })
+                        .collect();
+                    row.extend(cx.new_route_cost(cid).map(|cost| (cost, NEW_ROUTE, 0)));
+                    row.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite costs"));
+                    ties += row.windows(2).filter(|w| w[0].0 == w[1].0).count();
+                    row.truncate(k);
+                    let kept: Vec<_> = pending.leading[u]
+                        .iter()
+                        .map(|c| (c.cost, c.route, c.pos))
+                        .collect();
+                    assert_eq!(kept, row, "round {round}, customer {cid}");
+                }
+                // Any customer to any of its choices: a repair's own order is one of many.
+                let u = rng.random_range(0..pending.ids.len() as u64) as usize;
+                let at = rng.random_range(0..pending.leading[u].len() as u64) as usize;
+                let choice = pending.leading[u][at];
+                let cid = pending.remove(u);
+                let r = if choice.route == NEW_ROUTE {
+                    routes.push(vec![cid]);
+                    routes.len() - 1
+                } else {
+                    routes[choice.route].insert(choice.pos, cid);
+                    choice.route
+                };
+                assert!(pending.refresh(r, &routes[r], &cx, &deadline));
+            }
+        }
+        assert!(ties > 100, "the instances must produce equal costs: {ties}");
     }
 
     #[test]
@@ -661,7 +779,7 @@ mod tests {
             for (u, &cid) in unassigned.iter().enumerate() {
                 let mut costs: Vec<(usize, usize, f64)> = Vec::new();
                 for (ri, route) in sol.routes().iter().enumerate() {
-                    if let Some((pos, cost)) = cx.in_route(route, cid) {
+                    if let Some((pos, cost)) = cx.in_route(route, cx.load(route), cid) {
                         costs.push((ri, pos, cost));
                     }
                 }

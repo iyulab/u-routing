@@ -18,7 +18,12 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
-- Requires u-numflow 0.17.
+- Requires u-numflow 0.17 and u-metaheur 0.20.
+- `"alns"` finishes about two to four times as many iterations in the same time on plans with many routes. A repair read and
+  sorted every route's price for every pending customer before each placement, though a placement changes one route;
+  `GreedyInsertion` and `RegretInsertion` now keep each customer's cheapest insertions up to date with that route's prices. They
+  place exactly what they placed. 2,000 iterations, CVRPLIB X: 670 customers 12.8 s → 2.9 s, 819 customers 5.7 s → 2.7 s,
+  1,001 customers 9.9 s → 5.9 s.
 - **`"alns"` starts from the Clarke-Wright savings solution instead of the nearest-neighbour tour, and one iteration removes
   at most 100 customers.** On the CVRPLIB X instances of 800 and 1,001 customers the answer was the nearest-neighbour
   tour improved by local search (14.5 % above the best known at 1,001 customers, worse than `"savings"` itself at
