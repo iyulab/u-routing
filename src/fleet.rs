@@ -26,8 +26,8 @@
 
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{
-    effective_cost, has_soft_windows, route_checks_needed, route_feasible, route_peak_load,
-    RouteLimits,
+    effective_cost, has_pairs, has_soft_windows, has_time_windows, route_checks_needed,
+    route_feasible, route_peak_load, RouteLimits,
 };
 use crate::models::{Customer, Vehicle};
 
@@ -88,75 +88,145 @@ pub fn cheapest_insertion(
     distances: &DistanceMatrix,
     customers: &[Customer],
 ) -> Option<(usize, usize, f64)> {
-    let depot = 0;
-    let demand = customers[customer_id].demand();
-    let mut best: Option<(usize, usize, f64)> = None;
+    // What the instance says does not change from route to route: read it once, not per route.
     let soft = has_soft_windows(customers);
-
+    let windowed = has_time_windows(customers) || has_pairs(customers);
+    let mut best: Option<(usize, usize, f64)> = None;
     for (ri, route) in routes.iter().enumerate() {
-        let load: i32 = route.iter().map(|&c| customers[c].demand()).sum();
-        if load + demand > capacity_of(ri) {
-            continue;
-        }
         let limits = limits_of(ri);
-        if soft {
-            // The change in the route's distance plus lateness cost, evaluated whole.
-            let value = effective_cost(route, depot, distances, customers, &limits);
-            if !value.is_finite() {
-                continue;
-            }
-            for pos in 0..=route.len() {
-                let cost = soft_insertion_cost(
-                    route,
-                    value,
-                    pos,
-                    customer_id,
-                    distances,
-                    customers,
-                    &limits,
-                );
-                if let Some(cost) = cost {
-                    if best.as_ref().is_none_or(|b| cost < b.2) {
-                        best = Some((ri, pos, cost));
-                    }
-                }
-            }
-            continue;
-        }
-        let constrained = route_checks_needed(customers, &limits);
-        for pos in 0..=route.len() {
-            let prev = if pos == 0 { depot } else { route[pos - 1] };
-            let next = if pos == route.len() {
-                depot
-            } else {
-                route[pos]
-            };
-            let cost = distances.get(prev, customer_id) + distances.get(customer_id, next)
-                - distances.get(prev, next);
-            if best.as_ref().is_none_or(|b| cost < b.2)
-                && insertion_on_time(
-                    route,
-                    pos,
-                    customer_id,
-                    distances,
-                    customers,
-                    &limits,
-                    constrained,
-                )
-            {
-                best = Some((ri, pos, cost));
-            }
+        let bound = best.map_or(f64::INFINITY, |b| b.2);
+        if let Some((pos, cost)) = cheapest_in_route(
+            route,
+            capacity_of(ri),
+            &limits,
+            InstanceKind {
+                soft,
+                constrained: windowed || !limits.is_unlimited(),
+            },
+            customer_id,
+            distances,
+            customers,
+            bound,
+        ) {
+            best = Some((ri, pos, cost));
         }
     }
     best
 }
 
+/// What an instance's customers and a route's limits say about how an insertion is judged:
+/// each is a scan of every customer, so a search that makes many insertions reads them once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InstanceKind {
+    /// Some window is soft: an insertion costs its change in distance plus lateness, evaluated
+    /// whole.
+    pub(crate) soft: bool,
+    /// A window or a limit applies: an insertion has to be checked against the whole route.
+    pub(crate) constrained: bool,
+}
+
+impl InstanceKind {
+    /// Reads `customers` and `limits`.
+    pub(crate) fn of(customers: &[Customer], limits: &RouteLimits) -> Self {
+        Self {
+            soft: has_soft_windows(customers),
+            constrained: route_checks_needed(customers, limits),
+        }
+    }
+}
+
+/// The cheapest position for `customer_id` in `route` alone, as `(position, cost_increase)`,
+/// strictly below `bound` (the cheapest found so far in other routes, or infinity): the least
+/// cost, the earliest position among equals. `None` when the route cannot take the customer
+/// within `capacity` and `limits`, or no position beats `bound`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cheapest_in_route(
+    route: &[usize],
+    capacity: i32,
+    limits: &RouteLimits,
+    kind: InstanceKind,
+    customer_id: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    bound: f64,
+) -> Option<(usize, f64)> {
+    let load: i32 = route.iter().map(|&c| customers[c].demand()).sum();
+    if load + customers[customer_id].demand() > capacity {
+        return None;
+    }
+    cheapest_position(
+        route,
+        limits,
+        kind,
+        customer_id,
+        distances,
+        customers,
+        bound,
+    )
+}
+
+/// [`cheapest_in_route`] for a route known to have room for the customer.
+pub(crate) fn cheapest_position(
+    route: &[usize],
+    limits: &RouteLimits,
+    kind: InstanceKind,
+    customer_id: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    bound: f64,
+) -> Option<(usize, f64)> {
+    let depot = 0;
+    let mut best_cost = bound;
+    let mut best_pos = None;
+    if kind.soft {
+        // The change in the route's distance plus lateness cost, evaluated whole.
+        let value = effective_cost(route, depot, distances, customers, limits);
+        if !value.is_finite() {
+            return None;
+        }
+        for pos in 0..=route.len() {
+            let cost =
+                soft_insertion_cost(route, value, pos, customer_id, distances, customers, limits);
+            if let Some(cost) = cost {
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_pos = Some(pos);
+                }
+            }
+        }
+        return best_pos.map(|pos| (pos, best_cost));
+    }
+    for pos in 0..=route.len() {
+        let prev = if pos == 0 { depot } else { route[pos - 1] };
+        let next = if pos == route.len() {
+            depot
+        } else {
+            route[pos]
+        };
+        let cost = distances.get(prev, customer_id) + distances.get(customer_id, next)
+            - distances.get(prev, next);
+        if cost < best_cost
+            && insertion_on_time(
+                route,
+                pos,
+                customer_id,
+                distances,
+                customers,
+                limits,
+                kind.constrained,
+            )
+        {
+            best_cost = cost;
+            best_pos = Some(pos);
+        }
+    }
+    best_pos.map(|pos| (pos, best_cost))
+}
+
 /// The cheapest placement of the pickup-delivery pair (`pickup`, `delivery`) across `routes`, as
-/// `(route_index, pickup_position, delivery_position, cost_increase)`: the pickup is inserted
-/// first and the delivery after it (positions in the route as it stands, `pickup_position <=
-/// delivery_position`), so that the route stays within `capacity_of(route_index)` along the way
-/// and keeps every window, limit and pair in order. The increase is that of the route's priced
-/// distance. `None` when no route can take the pair.
+/// `(route_index, pickup_position, delivery_position, cost_increase)`: the cheapest of
+/// [`cheapest_pair_in_route`], the first route among equals. `None` when no route can take the
+/// pair.
 ///
 /// # Complexity
 /// O(R·n²) placements, each priced in O(n).
@@ -169,33 +239,65 @@ pub(crate) fn cheapest_pair_insertion(
     distances: &DistanceMatrix,
     customers: &[Customer],
 ) -> Option<(usize, usize, usize, f64)> {
-    let depot = 0;
     let mut best: Option<(usize, usize, usize, f64)> = None;
     for (ri, route) in routes.iter().enumerate() {
-        let limits = limits_of(ri);
-        let value = effective_cost(route, depot, distances, customers, &limits);
-        if !value.is_finite() {
-            continue;
+        let found = cheapest_pair_in_route(
+            route,
+            capacity_of(ri),
+            &limits_of(ri),
+            pickup,
+            delivery,
+            distances,
+            customers,
+        );
+        if let Some((i, j, cost)) = found {
+            if best.is_none_or(|b| cost < b.3) {
+                best = Some((ri, i, j, cost));
+            }
         }
-        let capacity = capacity_of(ri);
-        for i in 0..=route.len() {
-            for j in i..=route.len() {
-                let mut candidate = Vec::with_capacity(route.len() + 2);
-                candidate.extend_from_slice(&route[..i]);
-                candidate.push(pickup);
-                candidate.extend_from_slice(&route[i..j]);
-                candidate.push(delivery);
-                candidate.extend_from_slice(&route[j..]);
-                if route_peak_load(&candidate, customers) > capacity {
-                    continue;
-                }
-                // A placement the route does not allow costs infinity.
-                let with = effective_cost(&candidate, depot, distances, customers, &limits);
-                if with.is_finite() {
-                    let cost = with - value;
-                    if best.as_ref().is_none_or(|b| cost < b.3) {
-                        best = Some((ri, i, j, cost));
-                    }
+    }
+    best
+}
+
+/// The cheapest placement of the pickup-delivery pair in `route` alone, as
+/// `(pickup_position, delivery_position, cost_increase)`: the pickup is inserted first and the
+/// delivery after it (positions in the route as it stands, `pickup_position <=
+/// delivery_position`), so that the route stays within `capacity` along the way and keeps every
+/// window, limit and pair in order. The increase is that of the route's priced distance. `None`
+/// when the route cannot take the pair.
+pub(crate) fn cheapest_pair_in_route(
+    route: &[usize],
+    capacity: i32,
+    limits: &RouteLimits,
+    pickup: usize,
+    delivery: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+) -> Option<(usize, usize, f64)> {
+    let depot = 0;
+    let value = effective_cost(route, depot, distances, customers, limits);
+    if !value.is_finite() {
+        return None;
+    }
+    let mut best: Option<(usize, usize, f64)> = None;
+    let mut candidate = Vec::with_capacity(route.len() + 2);
+    for i in 0..=route.len() {
+        for j in i..=route.len() {
+            candidate.clear();
+            candidate.extend_from_slice(&route[..i]);
+            candidate.push(pickup);
+            candidate.extend_from_slice(&route[i..j]);
+            candidate.push(delivery);
+            candidate.extend_from_slice(&route[j..]);
+            if route_peak_load(&candidate, customers) > capacity {
+                continue;
+            }
+            // A placement the route does not allow costs infinity.
+            let with = effective_cost(&candidate, depot, distances, customers, limits);
+            if with.is_finite() {
+                let cost = with - value;
+                if best.is_none_or(|b| cost < b.2) {
+                    best = Some((i, j, cost));
                 }
             }
         }

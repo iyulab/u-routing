@@ -15,14 +15,50 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 - `fleet::limit_routes` (the route limit of `max_vehicles`) empties a route's pickup-delivery pairs and reinserts each pair as one unit -- the pickup before its delivery, in the route and at the positions that keep every window, limit and the vehicle's load along the way -- or leaves it unserved whole; plans without pairs are unchanged.
 - `GreedyInsertion` and `RegretInsertion` (the repair operators of the adaptive large neighbourhood search) place pickup-delivery pairs as units: a half a destroy operator left in a route comes out with its other half, and each pair goes, pickup first, at the cheapest position of any route (or a new route) that keeps the vehicle's load along the route, every window and every limit, or stays unassigned whole; instances without pairs repair exactly as before. On the Li & Lim instances of 100 tasks the search (300 iterations, a route worth 1000 in distance) ends on average 0.39 vehicles above the best known, against 3.61 for savings followed by pair relocation, with no unserved task and no violation. The `pdptw` example gained the method `alns`.
 - The plan checker's codes `pair_order` (`route`, `pickup`, `delivery`) and `pair_split` (`pickup`, `delivery`), and the .NET records `PlanViolation.PairOrder` / `PairSplit`; a response carries them once the request can state pairs.
-
 - The request takes pickup-delivery pairs: `customers[].delivery` on a pickup is the `id` of the customer that unloads it (the pickup's `demand` is what the pair carries; the delivery's own `demand` is 0). Every pair goes on one route, pickup first, within the vehicle's capacity at every stop; a route's `load` in `route_summaries` is its highest load along the way. `"nn"`, `"savings"` (which moves each pair to its cheapest place as part of the method) and `"alns"` plan pairs; `"ga"` refuses them, and `"savings"` and `"alns"` refuse a depot that lists several kinds of vehicle (`invalid_option`, `parameter` `method` / `vehicles`; `"nn"` takes any fleet). A `delivery` that names no customer, the customer itself, a customer with a `demand`, a customer that is a pickup too, or one that another pickup names already is refused (`invalid_option`; `duplicate_id` for the last); a pair whose pickup is too large for every vehicle is left out of the plan whole (`unassigned`). On the Li & Lim instances of 100 tasks through the request: `"savings"` +3.6 vehicles and +22.3 % distance over the best known, `"alns"` (300 iterations) +0.38 and +1.5 %, every plan accepted by `check_vrp_solution`. The WebAssembly request types (`delivery?: number | null`), the C library and the .NET client (`Customer.Delivery`) carry the field.
+- `local_search::relocate_improve_within` and `local_search::exchange_improve_within`: the inter-route descents with a
+  `u_metaheur::Deadline`; they stop taking moves when it passes and return the (feasible) solution as it then stands.
+  `relocate_improve` and `exchange_improve` are these with no deadline.
+- The ALNS destroy and repair operators (`ShawRemoval`, `WorstRemoval`, `GreedyInsertion`, `RegretInsertion`, and the
+  `Destroy` / `Repair` enums) implement `destroy_within` / `repair_within`, which give up when the deadline passes.
 
 ### Changed
 
 - **Breaking** (Rust API): `ViolationType` gains the variants `PairOrder` and `PairSplit`; an exhaustive `match` over it needs arms. In .NET `PlanViolation` gains the records `PairOrder` and `PairSplit`.
 - **Breaking** (Rust API): `RouteLimits` gains the field `capacity` (`RouteLimits::of(vehicle)` fills it; a struct literal needs it or `..RouteLimits::NONE`). `route_feasible` and `route_eval` check it against the peak load of a route with pickup-delivery pairs -- changing the order of such a route can overload the vehicle although the demands add up the same -- and against nothing else, so a request without pairs plans exactly as before.
-- Requires u-numflow 0.17.
+- Requires u-numflow 0.17 and u-metaheur 0.20.
+- `"alns"` finishes about two to four times as many iterations in the same time on plans with many routes. A repair read and
+  sorted every route's price for every pending customer before each placement, though a placement changes one route;
+  `GreedyInsertion` and `RegretInsertion` now keep each customer's cheapest insertions up to date with that route's prices. They
+  place exactly what they placed. 2,000 iterations, CVRPLIB X: 670 customers 12.8 s → 2.9 s, 819 customers 5.7 s → 2.7 s,
+  1,001 customers 9.9 s → 5.9 s.
+- **`"alns"` starts from the Clarke-Wright savings solution instead of the nearest-neighbour tour, and one iteration removes
+  at most 100 customers.** On the CVRPLIB X instances of 800 and 1,001 customers the answer was the nearest-neighbour
+  tour improved by local search (14.5 % above the best known at 1,001 customers, worse than `"savings"` itself at
+  7.0 %); it is now 6.2 % at 10 s. An iteration removed 10–40 % of the customers and rebuilt them greedily, which on a
+  thousand customers never gave back a better solution than the one it started from; the removed share is still 10–40 %
+  up to 250 customers, and at most 100 customers beyond that (Ropke & Pisinger 2006). Solomon (56 instances, seeds
+  1–3): mean gap to the best known distance +0.5 % → −1.1 % (more routes: 8.7 → 9.0; with `fixed_cost` 1000 8.0 routes at
+  +1.2 %), 0.3 s per instance instead of 1.3 s; CVRPLIB X 303–801 customers at 10 s, 5,000 iterations, seeds 1–3: 1.0–4.1 %
+  above the best known. The multi-depot Cordeau set (33 instances, seeds 1–3) goes from a mean gap of +4.8 % to +4.2 % (`pr` +8.7 % → +7.7 %), in
+  8 s instead of 21 s. Answers change for a given seed.
+
+### Fixed
+
+- `config.time_limit_ms` did not bound `"alns"` and `"ga"` on a large input. The limit was looked at only between
+  iterations (and generations), and one destroy-and-repair, or the education of one individual, takes seconds at a
+  thousand customers or more: 2,000 customers with `time_limit_ms: 500` took about 32 s with `"alns"` and 2.4 s with
+  `"ga"`. The deadline now reaches into the operators, the temperature calibration, the GA's seeding and the local
+  search of an individual's education; the same runs return in about 0.6 s with `stop_reason: "time_limit"`. A run too
+  short to finish an iteration returns its starting solution (a constructive route set improved by local search),
+  not a worse one.
+- `"alns"` on a large input was slow per iteration and then returned its starting solution however long it ran. An
+  iteration priced every pending customer against every route again after each placement, and Shaw removal compared
+  every assigned customer with every removed one; on 1,000 customers one iteration took about 0.6 s. The repairs now
+  keep each customer's cheapest insertion per route and recompute only the route a placement changed (`GreedyInsertion`
+  and `RegretInsertion` place exactly what they placed), `ShawRemoval` keeps each customer's relatedness to the removed
+  set and updates it per removal, and the position scans read the instance's window and limit flags once instead of
+  scanning every customer per position (about 0.05 s per iteration at 1,000 customers).
 
 ## [0.28.0] - 2026-11-13
 
