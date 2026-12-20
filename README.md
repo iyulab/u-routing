@@ -601,9 +601,9 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 
 | Method | Routes over the best known | Distance over the best known | Time per instance |
 |---|---|---|---|
-| `"savings"` | +3.6 | +22.3 % | 0.07 s |
-| `"alns"`, 300 iterations | +0.4 | +1.5 % | 24 s |
-| `"alns"`, `time_limit_ms: 3000` | +0.8 | +12.0 % | 3 s |
+| `"savings"` | +3.6 | +22.3 % | 4 ms |
+| `"alns"`, 300 iterations | +0.3 | +2.2 % | 0.9 s |
+| `"alns"`, `time_limit_ms: 3000` | +0.2 | +0.8 % | 3 s |
 
 **Config constraints:**
 
@@ -615,7 +615,7 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 | `elite_ratio` | GA | (0, 1) — outside is refused (`parameter_out_of_range`, `exclusive_min: 0`, `exclusive_max: 1`; 1 would make every individual an elite); must leave at least one elite in the population | 0.1 |
 | `max_iterations` | ALNS | >= 1 | 500 |
 | `seed` | Both | a whole number from 0 to 2^64 − 1 (optional) | random |
-| `time_limit_ms` | Both | a whole number of milliseconds, >= 1 (optional): the run returns the best plan found when it is spent | no limit |
+| `time_limit_ms` | Both | a whole number of milliseconds, >= 1 (optional): the run returns the best plan found when it is spent; the last local search over that plan may take up to a tenth of it more | no limit |
 | `max_vehicles` | All | >= 1 (optional) | no limit |
 | `balance` | All | `{ quantity: "load" \| "distance" \| "duration", weight: >= 0 }` (optional) — an unknown `quantity` is `unknown_option`, a negative `weight` `parameter_out_of_range` (`min: 0`), `"duration"` on a problem without time `invalid_option` | cost alone |
 

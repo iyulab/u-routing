@@ -25,8 +25,8 @@ use u_metaheur::Deadline;
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{route_checks_needed, RouteEvaluator, RouteLimits};
 use crate::local_search::{
-    eliminate_routes_within, exchange_improve_within, or_opt_improve, relocate_improve_within,
-    two_opt_improve,
+    eliminate_routes_within, exchange_improve_within, or_opt_improve_within,
+    relocate_improve_within, two_opt_improve_within,
 };
 use crate::models::{Customer, Solution, Vehicle};
 
@@ -118,8 +118,9 @@ pub(crate) fn educate(
             if deadline.passed() {
                 return r.clone();
             }
-            let (route, _) = two_opt_improve(r, depot, distances, customers, &limits);
-            or_opt_improve(&route, depot, distances, customers, &limits).0
+            let (route, _) =
+                two_opt_improve_within(r, depot, distances, customers, &limits, deadline);
+            or_opt_improve_within(&route, depot, distances, customers, &limits, deadline).0
         })
         .filter(|r| !r.is_empty())
         .collect();

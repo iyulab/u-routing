@@ -30,11 +30,12 @@ use crate::fleet::{cheapest_insertion, limit_routes};
 use crate::ga::RoutingGaProblem;
 use crate::ga::{split, split_tw};
 use crate::local_search::{
-    cross_depot_improve, or_opt_improve, pair_relocate_improve, two_opt_improve,
+    cross_depot_improve, or_opt_improve_within, pair_relocate_improve, two_opt_improve_within,
 };
 use crate::models::{num_depots, Customer, TimeWindow, Vehicle};
 use u_metaheur::alns::{AlnsConfig, AlnsRunner};
 use u_metaheur::ga::{GaConfig, GaRunner};
+use u_metaheur::Deadline;
 use u_metaheur::{ConfigError, StopReason};
 
 // ============================================================================
@@ -1417,7 +1418,15 @@ fn plan_by_depots(
         let depots_of: Vec<usize> = kinds.iter().map(|&k| vehicles[k].depot_id()).collect();
         let moved_routes: Vec<Vec<usize>> =
             moved.routes().iter().map(|r| r.customer_ids()).collect();
-        routes = apply_local_search_from(&moved_routes, &depots_of, &limits, dm, customers).0;
+        routes = apply_local_search_from(
+            &moved_routes,
+            &depots_of,
+            &limits,
+            dm,
+            customers,
+            &Deadline::start(None),
+        )
+        .0;
     }
     let stop_reason = if stops.contains(&StopReason::Cancelled) {
         StopReason::Cancelled
@@ -2608,22 +2617,52 @@ fn apply_local_search(
     dm: &DistanceMatrix,
     customers: &[Customer],
 ) -> (Vec<Vec<usize>>, f64) {
-    apply_local_search_from(routes, &vec![0; routes.len()], limits, dm, customers)
+    apply_local_search_from(
+        routes,
+        &vec![0; routes.len()],
+        limits,
+        dm,
+        customers,
+        &Deadline::start(None),
+    )
 }
 
-/// [`apply_local_search`] with the depot each route starts from.
+/// The last local search over the routes a search method found, as [`apply_local_search`]. The
+/// search has spent `limit_ms` when that is what ended it, so this has a budget of its own, a
+/// tenth of it: enough to finish on routes of usual length, and a bound on one of hundreds of
+/// stops.
+fn polish(
+    routes: &[Vec<usize>],
+    limits: &RouteLimits,
+    dm: &DistanceMatrix,
+    customers: &[Customer],
+    limit_ms: Option<u64>,
+) -> Vec<Vec<usize>> {
+    apply_local_search_from(
+        routes,
+        &vec![0; routes.len()],
+        &vec![*limits; routes.len()],
+        dm,
+        customers,
+        &Deadline::start(limit_ms.map(|ms| ms.div_ceil(10))),
+    )
+    .0
+}
+
+/// [`apply_local_search`] with the depot each route starts from, until `deadline` passes.
 fn apply_local_search_from(
     routes: &[Vec<usize>],
     depots: &[usize],
     limits: &[RouteLimits],
     dm: &DistanceMatrix,
     customers: &[Customer],
+    deadline: &Deadline,
 ) -> (Vec<Vec<usize>>, f64) {
     let mut improved_routes = Vec::with_capacity(routes.len());
     let mut total = 0.0;
     for ((route, limits), &depot) in routes.iter().zip(limits).zip(depots) {
-        let (r1, _) = two_opt_improve(route, depot, dm, customers, limits);
-        let (r2, dist) = or_opt_improve(&r1, depot, dm, customers, limits);
+        let (r1, _) = two_opt_improve_within(route, depot, dm, customers, limits, deadline);
+        let (r2, dist) = or_opt_improve_within(&r1, depot, dm, customers, limits, deadline);
         total += dist;
         improved_routes.push(r2);
     }
@@ -3272,8 +3311,7 @@ fn solve_ga(
     } else {
         split(tour, customers, dm, capacity, route_cost).routes
     };
-    let route_limits = vec![limits; routes.len()];
-    let (routes, _) = apply_local_search(&routes, &route_limits, dm, customers);
+    let routes = polish(&routes, &limits, dm, customers, time_limit(method, cfg)?);
     Ok(Plan {
         vehicles: vec![kind; routes.len()],
         routes,
@@ -3352,9 +3390,13 @@ fn solve_alns(
         .map_err(|e| settings_refused(Method::Alns, e))?;
 
     // Apply local search to improve ALNS result
-    let alns_routes: Vec<Vec<usize>> = result.best.routes().to_vec();
-    let route_limits = vec![limits; alns_routes.len()];
-    let (routes, _) = apply_local_search(&alns_routes, &route_limits, dm, customers);
+    let routes = polish(
+        result.best.routes(),
+        &limits,
+        dm,
+        customers,
+        time_limit(method, cfg)?,
+    );
     Ok(Plan {
         vehicles: vec![kind; routes.len()],
         routes,
@@ -6059,6 +6101,64 @@ mod tests {
             assert!(
                 took < Duration::from_millis(LIMIT_MS * 5 + 500),
                 "{method}: {took:?} for a {LIMIT_MS} ms limit"
+            );
+        }
+    }
+
+    /// The same when the vehicle can carry everyone, so one route holds hundreds of stops: 350
+    /// pickup-delivery pairs (an insertion is priced for every two positions), and 700 customers
+    /// with time windows (a local-search move is checked against the whole route).
+    #[test]
+    fn a_time_limit_bounds_the_whole_solve_on_long_routes() {
+        use std::time::{Duration, Instant};
+        const LIMIT_MS: u64 = 100;
+        let with = |f: &dyn Fn(&InputCustomer) -> serde_json::Value| -> Vec<InputCustomer> {
+            ring(700).iter().map(|c| customer(f(c))).collect()
+        };
+        let pairs = with(&|c| match c.id % 2 {
+            1 => serde_json::json!({
+                "id": c.id, "x": c.x, "y": c.y, "demand": 5.0, "delivery": c.id + 1
+            }),
+            _ => serde_json::json!({ "id": c.id, "x": c.x, "y": c.y, "demand": 0.0 }),
+        });
+        let windows = with(&|c| {
+            serde_json::json!({
+                "id": c.id, "x": c.x, "y": c.y, "demand": 1.0,
+                "time_window": [0.0, 6000.0]
+            })
+        });
+        for (name, method, customers) in [
+            ("pairs", "alns", &pairs),
+            ("windows", "alns", &windows),
+            ("windows", "ga", &windows),
+        ] {
+            let config = InputConfig {
+                max_generations: (method == "ga").then_some(1_000_000),
+                max_iterations: (method == "alns").then_some(100_000_000),
+                seed: Some(1),
+                time_limit_ms: Some(LIMIT_MS.into()),
+                ..InputConfig::default()
+            };
+            let started = Instant::now();
+            let out = solve(
+                &ProblemInput {
+                    depots: &[(0.0, 0.0)],
+                    customers,
+                    vehicles: &fleet(&[1000.0]),
+                    distances: None,
+                    durations: None,
+                },
+                method,
+                &config,
+            )
+            .expect("a time-limited run");
+            let took = started.elapsed();
+            eprintln!("{name}, {method}: {took:?}, {} routes", out.routes.len());
+            assert_eq!(out.stop_reason, StopReason::TimeLimit, "{name}, {method}");
+            assert!(out.unassigned.is_empty(), "{name}, {method}");
+            assert!(
+                took < Duration::from_millis(LIMIT_MS * 5 + 500),
+                "{name}, {method}: {took:?} for a {LIMIT_MS} ms limit"
             );
         }
     }

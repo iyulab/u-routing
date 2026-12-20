@@ -188,25 +188,51 @@ pub fn route_checks_needed(customers: &[Customer], limits: &RouteLimits) -> bool
 
 /// Whether the pairs a route touches are whole on it: every pickup on the route has its delivery
 /// later on the route, and every delivery has its pickup earlier. A route without pairs is
-/// ordered. O(n) for a route without pairs, and a scan of the route for each stop of a pair.
+/// ordered. O(n).
 pub fn pairs_ordered(route: &[usize], customers: &[Customer]) -> bool {
-    route
-        .iter()
-        .enumerate()
-        .all(|(index, &id)| pair_stop_whole(route, index, &customers[id]))
+    if route.len() > SCANNED_ROUTE {
+        return long_pairs_ordered(route, customers);
+    }
+    route.iter().enumerate().all(|(index, &id)| {
+        let customer = &customers[id];
+        customer
+            .delivery_index()
+            .is_none_or(|delivery| route[index + 1..].contains(&delivery))
+            && customer
+                .pickup_index()
+                .is_none_or(|pickup| route[..index].contains(&pickup))
+    })
 }
 
-/// Whether the stop at `index` of `route`, `customer`, has its partner in the right place: a
-/// pickup its delivery later on the route, a delivery its pickup earlier. A customer in no pair is
-/// always whole.
+/// The longest route whose pairs are looked up by scanning it, without allocating: on a longer
+/// one a scan per stop costs more than the set of the stops already made.
+const SCANNED_ROUTE: usize = 64;
+
+/// [`pairs_ordered`] in one pass: every delivery follows its pickup, and as many deliveries as
+/// pickups were made, so none is missing.
+fn long_pairs_ordered(route: &[usize], customers: &[Customer]) -> bool {
+    let mut made: Vec<bool> = Vec::new();
+    let mut open = 0usize;
+    for &id in route {
+        let customer = &customers[id];
+        if customer.delivery_index().is_some() {
+            made.resize(customers.len(), false);
+            made[id] = true;
+            open += 1;
+        } else if let Some(pickup) = customer.pickup_index() {
+            if !made.get(pickup).is_some_and(|&m| m) {
+                return false;
+            }
+            open -= 1;
+        }
+    }
+    open == 0
+}
+
+/// Whether `customer` is half of a pickup-delivery pair.
 #[inline]
-fn pair_stop_whole(route: &[usize], index: usize, customer: &Customer) -> bool {
-    customer
-        .delivery_index()
-        .is_none_or(|delivery| route[index + 1..].contains(&delivery))
-        && customer
-            .pickup_index()
-            .is_none_or(|pickup| route[..index].contains(&pickup))
+fn in_pair(customer: &Customer) -> bool {
+    customer.delivery_index().is_some() || customer.pickup_index().is_some()
 }
 
 /// Whether a route with pickup-delivery pairs keeps within `limits.capacity` at every stop. A route
@@ -234,9 +260,9 @@ fn pair_load_fits(route: &[usize], customers: &[Customer], limits: &RouteLimits)
 /// own), waiting for a window that has not opened, and service before
 /// moving on, and keeps every pickup-delivery pair whole and in order
 /// ([`pairs_ordered`]) within the capacity at every stop ([`RouteLimits::capacity`]; the capacity of
-/// a route without pairs is not checked here). O(n) and allocation-free
-/// (a route with pairs scans itself for each pair stop), so a search can ask it
-/// about every candidate move.
+/// a route without pairs is not checked here). O(n), and allocation-free but
+/// for a long route with pairs, so a search can ask it about every candidate
+/// move.
 pub fn route_feasible(
     route: &[usize],
     depot: usize,
@@ -254,14 +280,16 @@ pub fn route_feasible(
     let mut distance = 0.0;
     let mut prev = depot;
     let mut paired = false;
-    for (index, &cid) in route.iter().enumerate() {
+    for &cid in route {
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
-        if !pair_stop_whole(route, index, customer) {
-            return false;
+        if !paired && in_pair(customer) {
+            paired = true;
+            if !pairs_ordered(route, customers) {
+                return false;
+            }
         }
-        paired |= customer.delivery_index().is_some() || customer.pickup_index().is_some();
         let start = match customer.time_window() {
             Some(tw) => {
                 if tw.is_violated(arrival) && customer.lateness_penalty().is_none() {
@@ -326,7 +354,7 @@ pub(crate) fn effective_cost(
 /// limit of `limits` broken. The clock and the allowed set are those of
 /// [`route_feasible`] -- `route_eval(…).is_some()` is `route_feasible(…)` -- and
 /// the totals are those of [`RouteEvaluator::build_route`]. Capacity is checked as in
-/// [`route_feasible`]. O(n) and allocation-free.
+/// [`route_feasible`]. O(n), allocating as it does.
 pub fn route_eval(
     route: &[usize],
     depot: usize,
@@ -353,14 +381,16 @@ pub fn route_eval(
     let mut lateness_cost = 0.0;
     let mut prev = depot;
     let mut paired = false;
-    for (index, &cid) in route.iter().enumerate() {
+    for &cid in route {
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
-        if !pair_stop_whole(route, index, customer) {
-            return None;
+        if !paired && in_pair(customer) {
+            paired = true;
+            if !pairs_ordered(route, customers) {
+                return None;
+            }
         }
-        paired |= customer.delivery_index().is_some() || customer.pickup_index().is_some();
         let start = match customer.time_window() {
             Some(tw) => {
                 if tw.is_violated(arrival) {

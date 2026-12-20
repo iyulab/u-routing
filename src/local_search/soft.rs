@@ -11,6 +11,8 @@
 //! beats the route by the gain floor (steepest descent). Routes with no soft window never come here,
 //! so every result without a penalty is what it was.
 
+use u_metaheur::Deadline;
+
 use super::gain_floor;
 use super::or_opt::route_distance;
 use crate::distance::DistanceMatrix;
@@ -29,7 +31,8 @@ pub(crate) enum Neighbourhood {
 }
 
 /// Steepest descent in `which` over the effective cost. Returns the route and its distance -- the
-/// distance, as the searches it stands in for return, not the effective cost.
+/// distance, as the searches it stands in for return, not the effective cost. Once `deadline`
+/// passes, the best move found so far is the last.
 pub(crate) fn improve(
     route: &[usize],
     depot: usize,
@@ -37,14 +40,22 @@ pub(crate) fn improve(
     customers: &[Customer],
     limits: &RouteLimits,
     which: Neighbourhood,
+    deadline: &Deadline,
 ) -> (Vec<usize>, f64) {
     let floor = gain_floor(distances);
     let mut current = route.to_vec();
     let mut cost = effective_cost(&current, depot, distances, customers, limits);
-    loop {
+    while !deadline.passed() {
         let mut best_cost = cost - floor;
         let mut best: Option<Vec<usize>> = None;
+        // Looked at every so many neighbours: each is priced whole.
+        let (mut priced, mut spent) = (0usize, false);
         for_each_neighbour(&current, which, &mut |candidate| {
+            priced += 1;
+            if spent || (priced % 64 == 0 && deadline.passed()) {
+                spent = true;
+                return;
+            }
             let c = effective_cost(candidate, depot, distances, customers, limits);
             if c < best_cost {
                 best_cost = c;
@@ -191,8 +202,15 @@ mod tests {
         // From the late route the search moves 1 to the front (70 to 22) and then to the shorter
         // on-time order (20); from the on-time one it only takes the shorter on-time order.
         for start in [[2, 3, 1], [1, 2, 3]] {
-            let (end, distance) =
-                improve(&start, 0, &dm, &customers, &none, Neighbourhood::Relocate);
+            let (end, distance) = improve(
+                &start,
+                0,
+                &dm,
+                &customers,
+                &none,
+                Neighbourhood::Relocate,
+                &Deadline::start(None),
+            );
             assert_eq!(
                 (end.clone(), distance),
                 (vec![1, 3, 2], 20.0),
@@ -284,7 +302,15 @@ mod tests {
                 Neighbourhood::Relocate,
                 Neighbourhood::Reconnect,
             ] {
-                let (end, _) = improve(&start, 0, &dm, &customers, &none, which);
+                let (end, _) = improve(
+                    &start,
+                    0,
+                    &dm,
+                    &customers,
+                    &none,
+                    which,
+                    &Deadline::start(None),
+                );
                 let end_cost = effective_cost(&end, 0, &dm, &customers, &none);
                 assert!(end_cost <= start_cost + 1e-9, "{which:?} ended worse");
                 improved_some += usize::from(end_cost < start_cost - 1e-9);

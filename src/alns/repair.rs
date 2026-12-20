@@ -71,12 +71,15 @@ impl Context<'_> {
             }
             Unit::Pair { pickup, delivery } => cheapest_pair_in_route(
                 route,
+                0,
                 self.capacity,
                 self.limits,
+                self.kind.soft,
                 pickup,
                 delivery,
                 self.distances,
                 self.customers,
+                f64::INFINITY,
             )
             .map(|(pos, delivery_pos, cost)| Slot {
                 pos,

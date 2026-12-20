@@ -18,6 +18,8 @@
 //! Or, I. (1976). "Traveling Salesman-Type Combinatorial Problems and Their
 //! Relation to the Logistics of Blood Banking". PhD thesis.
 
+use u_metaheur::Deadline;
+
 use super::gain_floor;
 use super::soft::{self, Neighbourhood};
 use crate::distance::DistanceMatrix;
@@ -63,6 +65,27 @@ pub fn or_opt_improve(
     customers: &[Customer],
     limits: &RouteLimits,
 ) -> (Vec<usize>, f64) {
+    or_opt_improve_within(
+        route,
+        depot,
+        distances,
+        customers,
+        limits,
+        &Deadline::start(None),
+    )
+}
+
+/// [`or_opt_improve`] that stops taking moves when `deadline` passes and returns the route as it then
+/// stands, which keeps what the route it was given kept. On a route of hundreds of stops with
+/// windows or limits, where a move is checked against the whole route, the descent takes seconds.
+pub fn or_opt_improve_within(
+    route: &[usize],
+    depot: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    limits: &RouteLimits,
+    deadline: &Deadline,
+) -> (Vec<usize>, f64) {
     if route.len() < 2 {
         let dist = if route.is_empty() {
             0.0
@@ -80,6 +103,7 @@ pub fn or_opt_improve(
             customers,
             limits,
             Neighbourhood::Relocate,
+            deadline,
         );
     }
 
@@ -87,7 +111,7 @@ pub fn or_opt_improve(
     let mut current = route.to_vec();
     let mut improved = true;
 
-    while improved {
+    while improved && !deadline.passed() {
         improved = false;
 
         // Try segment sizes 1, 2, 3
@@ -95,7 +119,7 @@ pub fn or_opt_improve(
             let gate = |candidate: &[usize]| {
                 !constrained || route_feasible(candidate, depot, distances, customers, limits)
             };
-            if try_or_opt_pass(&mut current, depot, distances, seg_len, &gate) {
+            if try_or_opt_pass(&mut current, depot, distances, seg_len, &gate, deadline) {
                 improved = true;
             }
         }
@@ -125,6 +149,7 @@ fn try_or_opt_pass(
     distances: &DistanceMatrix,
     seg_len: usize,
     accepts: &dyn Fn(&[usize]) -> bool,
+    deadline: &Deadline,
 ) -> bool {
     let n = route.len();
     if n < seg_len + 1 {
@@ -137,6 +162,10 @@ fn try_or_opt_pass(
     let mut best_to = 0;
 
     for from in 0..=(n - seg_len) {
+        if deadline.passed() {
+            // The best move found so far is still a gain.
+            break;
+        }
         // Cost of removing segment [from..from+seg_len]
         let prev = if from == 0 { depot } else { route[from - 1] };
         let after = if from + seg_len >= n {

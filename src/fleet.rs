@@ -26,8 +26,8 @@
 
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{
-    effective_cost, has_pairs, has_soft_windows, has_time_windows, route_checks_needed,
-    route_feasible, route_peak_load, RouteLimits,
+    effective_cost, has_pairs, has_soft_windows, has_time_windows, load_change,
+    route_checks_needed, route_feasible, route_peak_load, RouteLimits,
 };
 use crate::models::{Customer, Vehicle};
 
@@ -229,7 +229,7 @@ pub(crate) fn cheapest_position(
 /// pair.
 ///
 /// # Complexity
-/// O(R·n²) placements, each priced in O(n).
+/// O(R·L²) placements, as [`cheapest_pair_in_route`].
 pub(crate) fn cheapest_pair_insertion(
     routes: &[Vec<usize>],
     capacity_of: impl Fn(usize) -> i32,
@@ -239,70 +239,140 @@ pub(crate) fn cheapest_pair_insertion(
     distances: &DistanceMatrix,
     customers: &[Customer],
 ) -> Option<(usize, usize, usize, f64)> {
+    let soft = has_soft_windows(customers);
     let mut best: Option<(usize, usize, usize, f64)> = None;
     for (ri, route) in routes.iter().enumerate() {
         let found = cheapest_pair_in_route(
             route,
+            0,
             capacity_of(ri),
             &limits_of(ri),
+            soft,
             pickup,
             delivery,
             distances,
             customers,
+            best.map_or(f64::INFINITY, |b| b.3),
         );
         if let Some((i, j, cost)) = found {
-            if best.is_none_or(|b| cost < b.3) {
-                best = Some((ri, i, j, cost));
-            }
+            best = Some((ri, i, j, cost));
         }
     }
     best
 }
 
 /// The cheapest placement of the pickup-delivery pair in `route` alone, as
-/// `(pickup_position, delivery_position, cost_increase)`: the pickup is inserted first and the
-/// delivery after it (positions in the route as it stands, `pickup_position <=
-/// delivery_position`), so that the route stays within `capacity` along the way and keeps every
-/// window, limit and pair in order. The increase is that of the route's priced distance. `None`
-/// when the route cannot take the pair.
+/// `(pickup_position, delivery_position, cost_increase)`, strictly below `bound`: the pickup is
+/// inserted first and the delivery after it (positions in the route as it stands,
+/// `pickup_position <= delivery_position`), so that the route stays within `capacity` along the
+/// way and keeps every window, limit and pair in order. The increase is that of the route's
+/// priced distance; the first position among equals. `None` when the route cannot take the pair,
+/// or no placement beats `bound`.
+///
+/// # Complexity
+/// O(L²) placements of a route of `L` stops. A delivery position that follows an overload or a
+/// missed window is not looked at, and without soft windows the placement is priced in O(1) from
+/// the edges it changes; only one cheaper than the best so far is checked against the whole route,
+/// in O(L).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cheapest_pair_in_route(
     route: &[usize],
+    depot: usize,
     capacity: i32,
     limits: &RouteLimits,
+    soft: bool,
     pickup: usize,
     delivery: usize,
     distances: &DistanceMatrix,
     customers: &[Customer],
+    bound: f64,
 ) -> Option<(usize, usize, f64)> {
-    let depot = 0;
     let value = effective_cost(route, depot, distances, customers, limits);
-    if !value.is_finite() {
+    if !value.is_finite() || route_peak_load(route, customers) > capacity {
         return None;
     }
-    let mut best: Option<(usize, usize, f64)> = None;
+    let carried = customers[pickup].demand();
+    let stop = |k: usize| route.get(k).copied().unwrap_or(depot);
+    let detour = |a: usize, c: usize, b: usize| {
+        distances.get(a, c) + distances.get(c, b) - distances.get(a, b)
+    };
+    // When the vehicle leaves `to`, coming from `from` which it left at `time`; `None` when it
+    // gets there after a hard window closes. A break only makes it later.
+    let leave = |time: f64, from: usize, to: usize| {
+        let arrival = time + distances.travel_time(from, to);
+        let customer = &customers[to];
+        let wait = match customer.time_window() {
+            Some(tw) if tw.is_violated(arrival) && customer.lateness_penalty().is_none() => {
+                return None;
+            }
+            Some(tw) => tw.waiting_time(arrival),
+            None => 0.0,
+        };
+        Some(arrival + wait + customer.service_duration())
+    };
+
+    let mut best_cost = bound;
+    let mut best = None;
     let mut candidate = Vec::with_capacity(route.len() + 2);
+    // The load and the clock on leaving the stop before position `i`.
+    let (mut load, mut time, mut prev) = (0, 0.0, depot);
     for i in 0..=route.len() {
+        if i > 0 {
+            load += load_change(customers, route[i - 1]);
+            time = leave(time, prev, route[i - 1])?;
+            prev = route[i - 1];
+        }
+        let Some(mut with_pair) = leave(time, prev, pickup) else {
+            continue;
+        };
+        let mut aboard = load + carried;
+        if aboard > capacity {
+            continue;
+        }
+        let pickup_detour = detour(prev, pickup, stop(i));
         for j in i..=route.len() {
+            // The stop before position `j`, with the pair's load aboard.
+            let before = if j == i { pickup } else { route[j - 1] };
+            if j > i {
+                aboard += load_change(customers, before);
+                let from = if j == i + 1 { pickup } else { route[j - 2] };
+                match leave(with_pair, from, before) {
+                    Some(t) if aboard <= capacity => with_pair = t,
+                    _ => break,
+                }
+            }
+            let priced = if j == i {
+                distances.get(prev, pickup)
+                    + distances.get(pickup, delivery)
+                    + distances.get(delivery, stop(i))
+                    - distances.get(prev, stop(i))
+            } else {
+                pickup_detour + detour(before, delivery, stop(j))
+            };
+            if !soft && priced >= best_cost {
+                continue;
+            }
             candidate.clear();
             candidate.extend_from_slice(&route[..i]);
             candidate.push(pickup);
             candidate.extend_from_slice(&route[i..j]);
             candidate.push(delivery);
             candidate.extend_from_slice(&route[j..]);
-            if route_peak_load(&candidate, customers) > capacity {
+            // With a soft window the lateness a detour causes counts too: evaluated whole.
+            let cost = if soft {
+                effective_cost(&candidate, depot, distances, customers, limits) - value
+            } else if route_feasible(&candidate, depot, distances, customers, limits) {
+                priced
+            } else {
                 continue;
-            }
-            // A placement the route does not allow costs infinity.
-            let with = effective_cost(&candidate, depot, distances, customers, limits);
-            if with.is_finite() {
-                let cost = with - value;
-                if best.is_none_or(|b| cost < b.2) {
-                    best = Some((i, j, cost));
-                }
+            };
+            if cost < best_cost {
+                best_cost = cost;
+                best = Some((i, j));
             }
         }
     }
-    best
+    best.map(|(i, j)| (i, j, best_cost))
 }
 
 /// What is left to place after a route is emptied: a customer on its own, or a pickup-delivery
@@ -482,6 +552,103 @@ pub fn limit_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pruned scan answers what evaluating every placement whole answers: hard and soft
+    /// windows, a distance limit, a break, tight capacity, a single customer among the pairs.
+    #[test]
+    fn the_cheapest_pair_placement_is_the_best_of_every_placement() {
+        use rand::RngExt;
+        let mut rng = u_numflow::random::create_rng(11);
+        let (mut placed, mut refused) = (0, 0);
+        for round in 0..400 {
+            let pairs = 5;
+            let mut customers = vec![Customer::depot(50.0, 50.0)];
+            for id in 1..=2 * pairs + 1 {
+                let (x, y) = (
+                    f64::from(rng.random_range(0..100u32)),
+                    f64::from(rng.random_range(0..100u32)),
+                );
+                let demand = if id % 2 == 1 {
+                    rng.random_range(1..6u32) as i32
+                } else {
+                    0
+                };
+                let mut c = Customer::new(id, x, y, demand, 2.0);
+                if id <= 2 * pairs {
+                    c = if id % 2 == 1 {
+                        c.pickup_of(id + 1)
+                    } else {
+                        c.delivery_of(id - 1)
+                    };
+                }
+                if round % 4 != 0 {
+                    let open = f64::from(rng.random_range(0..150u32));
+                    let width = f64::from(rng.random_range(100..500u32));
+                    c = c.with_time_window(TimeWindow::new(open, open + width).expect("window"));
+                    if round % 4 == 1 {
+                        c = c.with_lateness_penalty(0.5).expect("penalty");
+                    }
+                }
+                customers.push(c);
+            }
+            let dm = DistanceMatrix::from_customers(&customers);
+            let limits = RouteLimits {
+                max_distance: (round % 5 == 0).then_some(450.0),
+                rest: (round % 7 == 0).then(|| crate::models::VehicleBreak::new(50.0, 400.0, 20.0)),
+                ..RouteLimits::NONE
+            };
+            let capacity = 5 + round % 8;
+            // Pairs whole in the route, some nested, the single customer (11) in the middle.
+            let route: &[usize] = match round % 3 {
+                0 => &[1, 2, 3, 11, 4, 5, 6],
+                1 => &[1, 3, 2, 4, 11],
+                _ => &[5, 1, 3, 4, 6, 2],
+            };
+            let (pickup, delivery) = (7, 8);
+            let value = effective_cost(route, 0, &dm, &customers, &limits);
+            let mut best: Option<(usize, usize, f64)> = None;
+            if value.is_finite() && route_peak_load(route, &customers) <= capacity {
+                for i in 0..=route.len() {
+                    for j in i..=route.len() {
+                        let mut c = route.to_vec();
+                        c.insert(j, delivery);
+                        c.insert(i, pickup);
+                        if route_peak_load(&c, &customers) > capacity {
+                            continue;
+                        }
+                        let cost = effective_cost(&c, 0, &dm, &customers, &limits) - value;
+                        if cost.is_finite() && best.is_none_or(|b| cost < b.2 - 1e-9) {
+                            best = Some((i, j, cost));
+                        }
+                    }
+                }
+            }
+            let soft = has_soft_windows(&customers);
+            let found = cheapest_pair_in_route(
+                route,
+                0,
+                capacity,
+                &limits,
+                soft,
+                pickup,
+                delivery,
+                &dm,
+                &customers,
+                f64::INFINITY,
+            );
+            assert_eq!(found.is_some(), best.is_some(), "round {round}");
+            if let (Some(f), Some(b)) = (found, best) {
+                assert!((f.2 - b.2).abs() < 1e-8, "round {round}: {f:?} {b:?}");
+                placed += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(
+            placed > 50 && refused > 50,
+            "{placed} placed, {refused} refused"
+        );
+    }
     use crate::models::TimeWindow;
 
     /// The #301 report: six customers of demand 10 on a ring, vehicles of 20.

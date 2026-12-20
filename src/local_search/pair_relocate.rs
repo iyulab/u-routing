@@ -9,12 +9,13 @@
 //!
 //! # Complexity
 //!
-//! O(P · R · L³) per pass for P pairs and R routes of at most L stops (each of the L² placements
-//! in a route is evaluated in O(L)).
+//! O(P · R · L²) placements per pass for P pairs and R routes of at most L stops; only one that
+//! would be the best so far is checked against its whole route, in O(L).
 
 use super::gain_floor;
 use crate::distance::DistanceMatrix;
-use crate::evaluation::{effective_cost, route_peak_load, RouteEvaluator, RouteLimits};
+use crate::evaluation::{effective_cost, has_soft_windows, RouteEvaluator, RouteLimits};
+use crate::fleet::cheapest_pair_in_route;
 use crate::models::{Customer, Solution, Vehicle};
 
 /// The most passes over the pairs: each pass takes every pair that has an improving placement.
@@ -64,6 +65,7 @@ pub fn pair_relocate_improve(
     let depot = vehicle.depot_id();
     let limits = RouteLimits::of(vehicle);
     let floor = gain_floor(distances);
+    let soft = has_soft_windows(customers);
     let cost = |route: &[usize]| effective_cost(route, depot, distances, customers, &limits);
     let mut routes: Vec<Vec<usize>> = solution.routes().iter().map(|r| r.customer_ids()).collect();
     let mut costs: Vec<f64> = routes.iter().map(|r| cost(r)).collect();
@@ -87,46 +89,37 @@ pub fn pair_relocate_improve(
                 .collect();
             let without_cost = cost(&without);
 
-            // The best placement over every route, the pair's own included.
-            let mut best: Option<(f64, usize, Vec<usize>, f64)> = None;
-            for to in 0..routes.len() {
-                let base = if to == from { &without } else { &routes[to] };
-                let (old_total, other) = if to == from {
-                    (costs[from], 0.0)
-                } else {
-                    (costs[from] + costs[to], without_cost)
-                };
-                for i in 0..=base.len() {
-                    for j in i..=base.len() {
-                        let mut candidate = Vec::with_capacity(base.len() + 2);
-                        candidate.extend_from_slice(&base[..i]);
-                        candidate.push(pickup);
-                        candidate.extend_from_slice(&base[i..j]);
-                        candidate.push(delivery);
-                        candidate.extend_from_slice(&base[j..]);
-                        if route_peak_load(&candidate, customers) > vehicle.capacity() {
-                            continue;
-                        }
-                        let placed = cost(&candidate);
-                        // A placement the route does not allow costs infinity: no gain.
-                        let gain = old_total - (other + placed);
-                        if gain > floor && best.as_ref().is_none_or(|b| gain > b.0) {
-                            best = Some((gain, to, candidate, placed));
-                        }
-                    }
+            // The best placement over every route, the pair's own included: what taking the pair
+            // out saves, less what putting it back costs.
+            let saved = costs[from] - without_cost;
+            let mut best: Option<(usize, usize, usize)> = None;
+            let mut best_cost = saved - floor;
+            for (to, route) in routes.iter().enumerate() {
+                let found = cheapest_pair_in_route(
+                    if to == from { &without } else { route },
+                    depot,
+                    vehicle.capacity(),
+                    &limits,
+                    soft,
+                    pickup,
+                    delivery,
+                    distances,
+                    customers,
+                    best_cost,
+                );
+                if let Some((i, j, placed)) = found {
+                    best = Some((to, i, j));
+                    best_cost = placed;
                 }
             }
 
-            if let Some((_, to, candidate, placed)) = best {
-                if to == from {
-                    routes[from] = candidate;
-                    costs[from] = placed;
-                } else {
-                    routes[from] = without;
-                    costs[from] = without_cost;
-                    routes[to] = candidate;
-                    costs[to] = placed;
-                }
+            if let Some((to, i, j)) = best {
+                routes[from] = without;
+                // The delivery first: `j` counts the route as it stands.
+                routes[to].insert(j, delivery);
+                routes[to].insert(i, pickup);
+                costs[from] = cost(&routes[from]);
+                costs[to] = cost(&routes[to]);
                 improved = true;
             }
         }

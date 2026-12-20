@@ -19,6 +19,8 @@
 //! Lin, S. (1965). "Computer Solutions of the Traveling Salesman Problem",
 //! *Bell System Technical Journal* 44(10), 2245-2269.
 
+use u_metaheur::Deadline;
+
 use super::gain_floor;
 use super::or_opt::route_distance;
 use super::soft::{self, Neighbourhood};
@@ -79,6 +81,7 @@ pub fn three_opt_improve(
             customers,
             limits,
             Neighbourhood::Reconnect,
+            &Deadline::start(None),
         );
     }
 
