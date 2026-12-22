@@ -21,6 +21,8 @@
 //! Croes, G.A. (1958). "A method for solving traveling salesman problems",
 //! *Operations Research* 6(6), 791-812.
 
+use u_metaheur::Deadline;
+
 use super::gain_floor;
 use super::soft::{self, Neighbourhood};
 use crate::distance::DistanceMatrix;
@@ -69,6 +71,27 @@ pub fn two_opt_improve(
     customers: &[Customer],
     limits: &RouteLimits,
 ) -> (Vec<usize>, f64) {
+    two_opt_improve_within(
+        route,
+        depot,
+        distances,
+        customers,
+        limits,
+        &Deadline::start(None),
+    )
+}
+
+/// [`two_opt_improve`] that stops taking moves when `deadline` passes and returns the route as it then
+/// stands, which keeps what the route it was given kept. On a route of hundreds of stops with
+/// windows or limits, where a move is checked against the whole route, the descent takes seconds.
+pub fn two_opt_improve_within(
+    route: &[usize],
+    depot: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    limits: &RouteLimits,
+    deadline: &Deadline,
+) -> (Vec<usize>, f64) {
     if route.len() < 2 {
         let dist = if route.is_empty() {
             0.0
@@ -86,6 +109,7 @@ pub fn two_opt_improve(
             customers,
             limits,
             Neighbourhood::Reverse,
+            deadline,
         );
     }
 
@@ -94,11 +118,14 @@ pub fn two_opt_improve(
     let mut current = route.to_vec();
     let mut improved = true;
 
-    while improved {
+    while improved && !deadline.passed() {
         improved = false;
         let n = current.len();
 
         for i in 0..n - 1 {
+            if deadline.passed() {
+                break;
+            }
             for j in i + 1..n {
                 let delta = two_opt_delta(&current, depot, distances, i, j);
                 if delta < -floor {

@@ -16,6 +16,76 @@ pub fn has_time_windows(customers: &[Customer]) -> bool {
     customers.iter().any(|c| c.time_window().is_some())
 }
 
+/// Whether any customer belongs to a pickup-delivery pair
+/// ([`Customer::pickup_of`], [`Customer::delivery_of`]) -- the case where the order of a route
+/// matters beyond its times and where a route's load is not the sum of its demands.
+pub fn has_pairs(customers: &[Customer]) -> bool {
+    customers
+        .iter()
+        .any(|c| c.delivery_index().is_some() || c.pickup_index().is_some())
+}
+
+/// Appends to `route` the deliveries of the pickups on it that it does not deliver yet, in the order
+/// of their pickups: the shortest way to make a route that ends with open pickups whole.
+pub(crate) fn close_pairs(route: &mut Vec<usize>, customers: &[Customer]) {
+    let open: Vec<usize> = route
+        .iter()
+        .filter_map(|&id| customers[id].delivery_index())
+        .filter(|delivery| !route.contains(delivery))
+        .collect();
+    route.extend(open);
+}
+
+/// Whether `route` followed by `next` can still end as a whole route: the deliveries it then owes
+/// ([`close_pairs`]) added, the route keeps its windows, limits and pairs. A constructive search
+/// that adds one stop at a time asks this of every candidate, so that it never strands a pickup.
+/// `route` is left as it was.
+pub(crate) fn closes_feasibly(
+    route: &mut Vec<usize>,
+    next: usize,
+    depot: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    limits: &RouteLimits,
+) -> bool {
+    let kept = route.len();
+    route.push(next);
+    close_pairs(route, customers);
+    let fits = route_feasible(route, depot, distances, customers, limits);
+    route.truncate(kept);
+    fits
+}
+
+/// How much a stop at `id` changes the load: a customer adds its demand, a pickup adds the
+/// demand it loads, and a delivery takes off what its pickup loaded.
+pub(crate) fn load_change(customers: &[Customer], id: usize) -> i32 {
+    let customer = &customers[id];
+    match customer.pickup_index() {
+        Some(pickup) => -customers[pickup].demand(),
+        None => customer.demand(),
+    }
+}
+
+/// The most a vehicle carries at any point of `route` (customer ids, depot to depot): what its
+/// capacity has to cover. Without pickup-delivery pairs the load only grows, so this is the sum
+/// of the demands; with them it rises at a pickup and falls at its delivery, and the peak is the
+/// highest load after any stop.
+pub fn route_peak_load(route: &[usize], customers: &[Customer]) -> i32 {
+    let paired = route.iter().any(|&id| {
+        customers[id].delivery_index().is_some() || customers[id].pickup_index().is_some()
+    });
+    if !paired {
+        return route.iter().map(|&id| customers[id].demand()).sum();
+    }
+    let mut load = 0;
+    let mut peak = 0;
+    for &id in route {
+        load += load_change(customers, id);
+        peak = peak.max(load);
+    }
+    peak
+}
+
 /// Whether any customer has a time window whose end is soft
 /// ([`Customer::with_lateness_penalty`]) -- the case where a route's lateness is a cost the
 /// searches have to weigh, not a limit they check.
@@ -55,7 +125,10 @@ pub(crate) fn lateness_bound(customers: &[Customer], distances: &DistanceMatrix)
 
 /// What a vehicle allows one route besides its capacity: how far it may
 /// travel and how long it may take, depot to depot -- the limits
-/// [`RouteEvaluator::build_route`] reports as violations.
+/// [`RouteEvaluator::build_route`] reports as violations. The capacity itself is carried for
+/// one case only: a route with pickup-delivery pairs, whose load goes up and down along the
+/// route, so that visiting the same stops in another order can overload it (see
+/// [`RouteLimits::capacity`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RouteLimits {
     /// Longest total distance, including the return to the depot.
@@ -64,6 +137,12 @@ pub struct RouteLimits {
     pub max_duration: Option<f64>,
     /// The break the driver takes during the route ([`VehicleBreak`]).
     pub rest: Option<VehicleBreak>,
+    /// The most the vehicle carries at any point. [`route_feasible`] and [`route_eval`] check it
+    /// against the peak load of a route that has pickup-delivery pairs and against nothing else:
+    /// the load of any other route is the sum of its demands, which does not depend on the order,
+    /// and the searches that add a customer to a route check that sum themselves. `None`: not
+    /// checked.
+    pub capacity: Option<i32>,
 }
 
 impl RouteLimits {
@@ -72,6 +151,7 @@ impl RouteLimits {
         max_distance: None,
         max_duration: None,
         rest: None,
+        capacity: None,
     };
 
     /// The limits `vehicle` sets.
@@ -80,10 +160,12 @@ impl RouteLimits {
             max_distance: vehicle.max_distance(),
             max_duration: vehicle.max_duration(),
             rest: vehicle.rest(),
+            capacity: Some(vehicle.capacity()),
         }
     }
 
-    /// Whether nothing is set: no limit, no break.
+    /// Whether nothing is set: no limit, no break. (The capacity is not a limit in this sense: it
+    /// is only checked for routes with pairs, which [`route_checks_needed`] asks about anyway.)
     pub fn is_unlimited(&self) -> bool {
         self.max_distance.is_none() && self.max_duration.is_none() && self.rest.is_none()
     }
@@ -97,10 +179,76 @@ impl RouteLimits {
 }
 
 /// Whether a search has to ask [`route_feasible`] about its candidates at all:
-/// only when a customer has a time window or the vehicle sets a limit. Without
-/// either, every sequence is feasible apart from capacity.
+/// only when a customer has a time window, the vehicle sets a limit, or a
+/// customer belongs to a pickup-delivery pair. Without any of them, every
+/// sequence is feasible apart from capacity.
 pub fn route_checks_needed(customers: &[Customer], limits: &RouteLimits) -> bool {
-    has_time_windows(customers) || !limits.is_unlimited()
+    has_time_windows(customers) || !limits.is_unlimited() || has_pairs(customers)
+}
+
+/// Whether the pairs a route touches are whole on it: every pickup on the route has its delivery
+/// later on the route, and every delivery has its pickup earlier. A route without pairs is
+/// ordered. O(n).
+pub fn pairs_ordered(route: &[usize], customers: &[Customer]) -> bool {
+    if route.len() > SCANNED_ROUTE {
+        return long_pairs_ordered(route, customers);
+    }
+    route.iter().enumerate().all(|(index, &id)| {
+        let customer = &customers[id];
+        customer
+            .delivery_index()
+            .is_none_or(|delivery| route[index + 1..].contains(&delivery))
+            && customer
+                .pickup_index()
+                .is_none_or(|pickup| route[..index].contains(&pickup))
+    })
+}
+
+/// The longest route whose pairs are looked up by scanning it, without allocating: on a longer
+/// one a scan per stop costs more than the set of the stops already made.
+const SCANNED_ROUTE: usize = 64;
+
+/// [`pairs_ordered`] in one pass: every delivery follows its pickup, and as many deliveries as
+/// pickups were made, so none is missing.
+fn long_pairs_ordered(route: &[usize], customers: &[Customer]) -> bool {
+    let mut made: Vec<bool> = Vec::new();
+    let mut open = 0usize;
+    for &id in route {
+        let customer = &customers[id];
+        if customer.delivery_index().is_some() {
+            made.resize(customers.len(), false);
+            made[id] = true;
+            open += 1;
+        } else if let Some(pickup) = customer.pickup_index() {
+            if !made.get(pickup).is_some_and(|&m| m) {
+                return false;
+            }
+            open -= 1;
+        }
+    }
+    open == 0
+}
+
+/// Whether `customer` is half of a pickup-delivery pair.
+#[inline]
+fn in_pair(customer: &Customer) -> bool {
+    customer.delivery_index().is_some() || customer.pickup_index().is_some()
+}
+
+/// Whether a route with pickup-delivery pairs keeps within `limits.capacity` at every stop. A route
+/// without pairs, or limits without a capacity, always does: see [`RouteLimits::capacity`].
+fn pair_load_fits(route: &[usize], customers: &[Customer], limits: &RouteLimits) -> bool {
+    let Some(capacity) = limits.capacity else {
+        return true;
+    };
+    let (mut paired, mut load, mut peak) = (false, 0, 0);
+    for &id in route {
+        let customer = &customers[id];
+        paired |= customer.delivery_index().is_some() || customer.pickup_index().is_some();
+        load += load_change(customers, id);
+        peak = peak.max(load);
+    }
+    !paired || peak <= capacity
 }
 
 /// Whether a route `depot → route[0] → … → depot` reaches every customer by
@@ -110,8 +258,11 @@ pub fn route_checks_needed(customers: &[Customer], limits: &RouteLimits) -> bool
 /// [`RouteEvaluator::build_route`]: departure at 0, travel times from
 /// [`DistanceMatrix::travel_time`] (the distances unless it has times of its
 /// own), waiting for a window that has not opened, and service before
-/// moving on. Capacity is not checked here. O(n) and allocation-free, so a
-/// search can ask it about every candidate move.
+/// moving on, and keeps every pickup-delivery pair whole and in order
+/// ([`pairs_ordered`]) within the capacity at every stop ([`RouteLimits::capacity`]; the capacity of
+/// a route without pairs is not checked here). O(n), and allocation-free but
+/// for a long route with pairs, so a search can ask it about every candidate
+/// move.
 pub fn route_feasible(
     route: &[usize],
     depot: usize,
@@ -120,16 +271,25 @@ pub fn route_feasible(
     limits: &RouteLimits,
 ) -> bool {
     if let Some(rest) = &limits.rest {
-        return schedule::schedule(route, depot, distances, customers, rest)
-            .is_some_and(|s| limits.allow(s.distance, s.duration));
+        return pairs_ordered(route, customers)
+            && pair_load_fits(route, customers, limits)
+            && schedule::schedule(route, depot, distances, customers, rest)
+                .is_some_and(|s| limits.allow(s.distance, s.duration));
     }
     let mut time = 0.0;
     let mut distance = 0.0;
     let mut prev = depot;
+    let mut paired = false;
     for &cid in route {
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
+        if !paired && in_pair(customer) {
+            paired = true;
+            if !pairs_ordered(route, customers) {
+                return false;
+            }
+        }
         let start = match customer.time_window() {
             Some(tw) => {
                 if tw.is_violated(arrival) && customer.lateness_penalty().is_none() {
@@ -142,10 +302,11 @@ pub fn route_feasible(
         time = start + customer.service_duration();
         prev = cid;
     }
-    limits.allow(
-        distance + distances.get(prev, depot),
-        time + distances.travel_time(prev, depot),
-    )
+    (!paired || pair_load_fits(route, customers, limits))
+        && limits.allow(
+            distance + distances.get(prev, depot),
+            time + distances.travel_time(prev, depot),
+        )
 }
 
 /// What [`route_eval`] reports of a route that is allowed.
@@ -192,8 +353,8 @@ pub(crate) fn effective_cost(
 /// depot`, or `None` if it is not allowed: a late arrival at a hard window, or a
 /// limit of `limits` broken. The clock and the allowed set are those of
 /// [`route_feasible`] -- `route_eval(…).is_some()` is `route_feasible(…)` -- and
-/// the totals are those of [`RouteEvaluator::build_route`]. Capacity is not
-/// checked here. O(n) and allocation-free.
+/// the totals are those of [`RouteEvaluator::build_route`]. Capacity is checked as in
+/// [`route_feasible`]. O(n), allocating as it does.
 pub fn route_eval(
     route: &[usize],
     depot: usize,
@@ -202,6 +363,9 @@ pub fn route_eval(
     limits: &RouteLimits,
 ) -> Option<RouteEval> {
     if let Some(rest) = &limits.rest {
+        if !pairs_ordered(route, customers) || !pair_load_fits(route, customers, limits) {
+            return None;
+        }
         let s = schedule::schedule(route, depot, distances, customers, rest)?;
         return limits.allow(s.distance, s.duration).then_some(RouteEval {
             distance: s.distance,
@@ -216,10 +380,17 @@ pub fn route_eval(
     let mut lateness = 0.0;
     let mut lateness_cost = 0.0;
     let mut prev = depot;
+    let mut paired = false;
     for &cid in route {
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
+        if !paired && in_pair(customer) {
+            paired = true;
+            if !pairs_ordered(route, customers) {
+                return None;
+            }
+        }
         let start = match customer.time_window() {
             Some(tw) => {
                 if tw.is_violated(arrival) {
@@ -234,6 +405,9 @@ pub fn route_eval(
         };
         time = start + customer.service_duration();
         prev = cid;
+    }
+    if paired && !pair_load_fits(route, customers, limits) {
+        return None;
     }
     let distance = distance + distances.get(prev, depot);
     let duration = time + distances.travel_time(prev, depot);
@@ -297,6 +471,61 @@ mod tests {
                 "max_distance {max}"
             );
         }
+    }
+
+    /// Two pairs of 3 on a line: the same four stops are within a capacity of 4 when each pair is
+    /// delivered before the next is loaded (peak 3) and over it when both are loaded first (peak 6),
+    /// though the demands add up to 6 either way -- so the order alone decides whether the route
+    /// overloads the vehicle.
+    #[test]
+    fn the_order_of_a_route_with_pairs_decides_whether_it_overloads_the_vehicle() {
+        let customers = vec![
+            Customer::depot(0.0, 0.0),
+            Customer::new(1, 1.0, 0.0, 3, 0.0).pickup_of(3),
+            Customer::new(2, 2.0, 0.0, 3, 0.0).pickup_of(4),
+            Customer::new(3, 3.0, 0.0, 0, 0.0).delivery_of(1),
+            Customer::new(4, 4.0, 0.0, 0, 0.0).delivery_of(2),
+        ];
+        let dm = DistanceMatrix::from_customers(&customers);
+        let (in_turn, together) = ([1, 3, 2, 4], [1, 2, 3, 4]);
+        assert_eq!(route_peak_load(&in_turn, &customers), 3);
+        assert_eq!(route_peak_load(&together, &customers), 6);
+        let loose_break = VehicleBreak::new(0.0, 1000.0, 1.0);
+        for rest in [None, Some(loose_break)] {
+            let capacity = |capacity| RouteLimits {
+                capacity,
+                rest,
+                ..RouteLimits::NONE
+            };
+            let fits = |route: &[usize], limits: &RouteLimits| {
+                let feasible = route_feasible(route, 0, &dm, &customers, limits);
+                assert_eq!(
+                    feasible,
+                    route_eval(route, 0, &dm, &customers, limits).is_some(),
+                    "route_feasible and route_eval agree on {route:?}"
+                );
+                feasible
+            };
+            assert!(fits(&in_turn, &capacity(Some(4))), "{rest:?}");
+            assert!(!fits(&together, &capacity(Some(4))), "{rest:?}");
+            assert!(!fits(&together, &capacity(Some(5))), "{rest:?}");
+            assert!(fits(&together, &capacity(Some(6))), "{rest:?}");
+            // No capacity given: the order alone is all that is asked.
+            assert!(fits(&together, &capacity(None)), "{rest:?}");
+        }
+        // A route without pairs is not asked about its capacity here, whatever it carries.
+        let plain = vec![
+            Customer::depot(0.0, 0.0),
+            Customer::new(1, 1.0, 0.0, 9, 0.0),
+            Customer::new(2, 2.0, 0.0, 9, 0.0),
+        ];
+        let plain_dm = DistanceMatrix::from_customers(&plain);
+        let limits = RouteLimits {
+            capacity: Some(4),
+            ..RouteLimits::NONE
+        };
+        assert!(route_feasible(&[1, 2], 0, &plain_dm, &plain, &limits));
+        assert!(route_eval(&[1, 2], 0, &plain_dm, &plain, &limits).is_some());
     }
 
     #[test]

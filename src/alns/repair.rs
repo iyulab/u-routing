@@ -5,6 +5,12 @@
 //! - [`GreedyInsertion`] — Inserts each customer at the cheapest position
 //! - [`RegretInsertion`] — Inserts the customer with highest regret value first
 //!
+//! # Pickup-delivery pairs
+//!
+//! Either half of a pair alone is not a route, so what a repair places is a unit: a customer, or
+//! a pair with its pickup before its delivery. A half that a destroy operator left in a route is
+//! taken out with its other half first, and a pair that fits nowhere stays unassigned whole.
+//!
 //! # Reference
 //!
 //! Ropke, S. & Pisinger, D. (2006). "An Adaptive Large Neighborhood Search
@@ -16,10 +22,11 @@ use u_metaheur::alns::RepairOperator;
 use u_metaheur::Deadline;
 
 use crate::distance::DistanceMatrix;
-use crate::evaluation::{effective_cost, route_feasible, RouteLimits};
-use crate::fleet::{cheapest_position, InstanceKind};
+use crate::evaluation::{effective_cost, has_pairs, route_feasible, route_peak_load, RouteLimits};
+use crate::fleet::{cheapest_pair_in_route, cheapest_position, units_of, InstanceKind, Unit};
 use crate::models::Customer;
 
+use super::destroy::remove_customer;
 use super::solution_repr::RoutingSolution;
 
 /// What every insertion of one repair is judged by: the instance, the vehicle's capacity and
@@ -40,21 +47,46 @@ impl Context<'_> {
         route.iter().map(|&c| self.customers[c].demand()).sum()
     }
 
-    /// The cheapest position of `customer_id` in `route`, which carries `load`, as
-    /// `(position, cost_increase)`.
-    fn in_route(&self, route: &[usize], load: i32, customer_id: usize) -> Option<(usize, f64)> {
-        if load + self.customers[customer_id].demand() > self.capacity {
-            return None;
+    /// The cheapest position of `unit` in `route`, whose customers ask for `load` together.
+    fn in_route(&self, route: &[usize], load: i32, unit: Unit) -> Option<Slot> {
+        match unit {
+            Unit::One(customer_id) => {
+                if load + self.customers[customer_id].demand() > self.capacity {
+                    return None;
+                }
+                cheapest_position(
+                    route,
+                    self.limits,
+                    self.kind,
+                    customer_id,
+                    self.distances,
+                    self.customers,
+                    f64::INFINITY,
+                )
+                .map(|(pos, cost)| Slot {
+                    pos,
+                    delivery_pos: pos,
+                    cost,
+                })
+            }
+            Unit::Pair { pickup, delivery } => cheapest_pair_in_route(
+                route,
+                0,
+                self.capacity,
+                self.limits,
+                self.kind.soft,
+                pickup,
+                delivery,
+                self.distances,
+                self.customers,
+                f64::INFINITY,
+            )
+            .map(|(pos, delivery_pos, cost)| Slot {
+                pos,
+                delivery_pos,
+                cost,
+            }),
         }
-        cheapest_position(
-            route,
-            self.limits,
-            self.kind,
-            customer_id,
-            self.distances,
-            self.customers,
-            f64::INFINITY,
-        )
     }
 
     /// Whether a route of this one customer reaches it on time and within the vehicle's limits.
@@ -70,10 +102,25 @@ impl Context<'_> {
             )
     }
 
+    /// What opening a route for `unit` alone costs, or `None` when that route is not allowed.
+    fn new_route_cost(&self, unit: Unit) -> Option<f64> {
+        match unit {
+            Unit::One(customer_id) => self.customer_route_cost(customer_id),
+            Unit::Pair { pickup, delivery } => {
+                let route = [pickup, delivery];
+                if route_peak_load(&route, self.customers) > self.capacity {
+                    return None;
+                }
+                let cost = effective_cost(&route, 0, self.distances, self.customers, self.limits);
+                cost.is_finite().then_some(self.route_cost + cost)
+            }
+        }
+    }
+
     /// What opening a route for `customer_id` alone costs: `route_cost` (the vehicle's fixed cost
     /// in distance units) plus the round trip, or `None` when even that route breaks a time
     /// window or a limit.
-    fn new_route_cost(&self, customer_id: usize) -> Option<f64> {
+    fn customer_route_cost(&self, customer_id: usize) -> Option<f64> {
         if self.kind.soft {
             // A route of its own is late where the customer cannot be reached in time, and that
             // costs.
@@ -94,38 +141,58 @@ impl Context<'_> {
     }
 }
 
-/// The customers a repair still has to place, each with its cheapest insertion into every route
+/// The units (customers, or pickup-delivery pairs) a repair still has to place, each with its cheapest insertion into every route
 /// and the cost of a route of its own.
 ///
-/// Placing a customer changes one route, so only that route's column is computed again: a
-/// repair that re-priced every route for every customer after each placement spent most of its
-/// time on routes that had not changed (O(u²·n) for `u` customers over `n`, now O(u·n + u²·L)
-/// with `L` the length of a route). What each customer's `k` cheapest choices are is kept the same
+/// Placing a unit changes one route, so only that route's column is computed again: a
+/// repair that re-priced every route for every unit after each placement spent most of its
+/// time on routes that had not changed (O(u²·n) for `u` units over `n` customers, now O(u·n + u²·L)
+/// with `L` the length of a route). What each unit's `k` cheapest choices are is kept the same
 /// way: reading them from the whole row before every placement costs more than the pricing itself
 /// once a plan has many routes.
 struct Pending {
-    ids: Vec<usize>,
-    /// `table[u][r]`: the cheapest `(position, cost_increase)` of `ids[u]` in route `r`.
-    table: Vec<Vec<Option<(usize, f64)>>>,
-    /// `fresh[u]`: what a route of its own costs `ids[u]`.
+    units: Vec<Unit>,
+    /// `table[u][r]`: the cheapest place of `units[u]` in route `r`.
+    table: Vec<Vec<Option<Slot>>>,
+    /// `fresh[u]`: what a route of its own costs `units[u]`.
     fresh: Vec<Option<f64>>,
-    /// `leading[u]`: the `k` cheapest choices of `ids[u]` -- an existing route or
+    /// `leading[u]`: the `k` cheapest choices of `units[u]` -- an existing route or
     /// [`NEW_ROUTE`] -- by cost, equal costs by route (a new route last).
     leading: Vec<Vec<Choice>>,
     /// How many choices `leading` keeps per customer.
     k: usize,
 }
 
-/// One way to place a customer: the route ([`NEW_ROUTE`] for one of its own), the position in it
-/// and what it costs.
+/// A place in a route: the position of a customer, or of a pickup and its delivery (both counted
+/// in the route as it stands; a customer alone has them equal), and what it costs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Slot {
+    pos: usize,
+    delivery_pos: usize,
+    cost: f64,
+}
+
+/// One way to place a unit: the route ([`NEW_ROUTE`] for one of its own), the place in it and
+/// what it costs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Choice {
     route: usize,
     pos: usize,
+    delivery_pos: usize,
     cost: f64,
 }
 
 impl Choice {
+    /// `slot` of route `route`.
+    fn at(route: usize, slot: Slot) -> Self {
+        Self {
+            route,
+            pos: slot.pos,
+            delivery_pos: slot.delivery_pos,
+            cost: slot.cost,
+        }
+    }
+
     /// Whether this one ranks ahead of `other`: cheaper, or as cheap on an earlier route.
     fn before(&self, other: &Self) -> bool {
         self.cost < other.cost || (self.cost == other.cost && self.route < other.route)
@@ -142,18 +209,19 @@ fn rank(leading: &mut Vec<Choice>, choice: Choice, k: usize) {
     leading.truncate(k);
 }
 
-/// The `k` cheapest choices of one customer, read from its whole row.
-fn leading_choices(row: &[Option<(usize, f64)>], fresh: Option<f64>, k: usize) -> Vec<Choice> {
+/// The `k` cheapest choices of one unit, read from its whole row.
+fn leading_choices(row: &[Option<Slot>], fresh: Option<f64>, k: usize) -> Vec<Choice> {
     let mut leading = Vec::new();
     for (route, entry) in row.iter().enumerate() {
-        if let Some((pos, cost)) = *entry {
-            rank(&mut leading, Choice { route, pos, cost }, k);
+        if let Some(slot) = *entry {
+            rank(&mut leading, Choice::at(route, slot), k);
         }
     }
     if let Some(cost) = fresh {
         let choice = Choice {
             route: NEW_ROUTE,
             pos: 0,
+            delivery_pos: 0,
             cost,
         };
         rank(&mut leading, choice, k);
@@ -162,35 +230,35 @@ fn leading_choices(row: &[Option<(usize, f64)>], fresh: Option<f64>, k: usize) -
 }
 
 impl Pending {
-    /// Prices every customer of `ids` against `routes`, keeping the `k` cheapest choices of each;
+    /// Prices every one of `units` against `routes`, keeping the `k` cheapest choices of each;
     /// `None` when `deadline` passes first.
     fn new(
-        ids: Vec<usize>,
+        units: Vec<Unit>,
         k: usize,
         routes: &[Vec<usize>],
         cx: &Context<'_>,
         deadline: &Deadline,
     ) -> Option<Self> {
-        let mut table = Vec::with_capacity(ids.len());
-        let mut fresh = Vec::with_capacity(ids.len());
-        let mut leading = Vec::with_capacity(ids.len());
+        let mut table = Vec::with_capacity(units.len());
+        let mut fresh = Vec::with_capacity(units.len());
+        let mut leading = Vec::with_capacity(units.len());
         let loads: Vec<i32> = routes.iter().map(|r| cx.load(r)).collect();
-        for &cid in &ids {
+        for &unit in &units {
             if deadline.passed() {
                 return None;
             }
             let row: Vec<_> = routes
                 .iter()
                 .zip(&loads)
-                .map(|(r, &load)| cx.in_route(r, load, cid))
+                .map(|(r, &load)| cx.in_route(r, load, unit))
                 .collect();
-            let alone = cx.new_route_cost(cid);
+            let alone = cx.new_route_cost(unit);
             leading.push(leading_choices(&row, alone, k));
             table.push(row);
             fresh.push(alone);
         }
         Some(Self {
-            ids,
+            units,
             table,
             fresh,
             leading,
@@ -199,18 +267,18 @@ impl Pending {
     }
 
     fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.units.is_empty()
     }
 
-    /// Takes customer `u` out (the others keep their order); returns its id.
-    fn remove(&mut self, u: usize) -> usize {
+    /// Takes unit `u` out (the others keep their order); returns it.
+    fn remove(&mut self, u: usize) -> Unit {
         self.table.remove(u);
         self.fresh.remove(u);
         self.leading.remove(u);
-        self.ids.remove(u)
+        self.units.remove(u)
     }
 
-    /// Prices every customer against route `r`, which has changed -- or is the new route after
+    /// Prices every unit against route `r`, which has changed -- or is the new route after
     /// the last one. `false` when `deadline` passes first.
     fn refresh(
         &mut self,
@@ -220,11 +288,11 @@ impl Pending {
         deadline: &Deadline,
     ) -> bool {
         let load = cx.load(route);
-        for u in 0..self.ids.len() {
+        for u in 0..self.units.len() {
             if deadline.passed() {
                 return false;
             }
-            let entry = cx.in_route(route, load, self.ids[u]);
+            let entry = cx.in_route(route, load, self.units[u]);
             if r < self.table[u].len() {
                 self.table[u][r] = entry;
             } else {
@@ -233,17 +301,100 @@ impl Pending {
             if self.leading[u].iter().any(|held| held.route == r) {
                 // A choice that led has changed: one that did not lead may now.
                 self.leading[u] = leading_choices(&self.table[u], self.fresh[u], self.k);
-            } else if let Some((pos, cost)) = entry {
-                let choice = Choice {
-                    route: r,
-                    pos,
-                    cost,
-                };
-                rank(&mut self.leading[u], choice, self.k);
+            } else if let Some(slot) = entry {
+                rank(&mut self.leading[u], Choice::at(r, slot), self.k);
             }
         }
         true
     }
+}
+
+/// What there is to place in `sol`, whose unassigned customers are taken out: every customer
+/// alone when the instance has no pairs, and otherwise its pairs whole -- the other half of one
+/// that a destroy operator split comes out of its route too.
+fn take_units(sol: &mut RoutingSolution, customers: &[Customer]) -> Vec<Unit> {
+    let mut unassigned = std::mem::take(sol.unassigned_mut());
+    if has_pairs(customers) {
+        for c in unassigned.clone() {
+            let partner = customers[c]
+                .delivery_index()
+                .or(customers[c].pickup_index());
+            if let Some(partner) = partner {
+                if !unassigned.contains(&partner) && remove_customer(sol, partner) {
+                    unassigned.push(partner);
+                }
+            }
+        }
+        sol.remove_empty_routes();
+    }
+    units_of(&unassigned, customers)
+}
+
+/// Places every unit of `sol`'s unassigned customers, the one `pick` chooses next from what is
+/// pending, as `(unit, choice)`, at that choice. With nothing to choose, the first unit opens a
+/// route when it may, or stays unassigned. `None` when `deadline` passes first.
+fn place_all(
+    solution: &RoutingSolution,
+    cx: &Context<'_>,
+    k: usize,
+    deadline: &Deadline,
+    pick: impl Fn(&Pending) -> Option<(usize, Choice)>,
+) -> Option<RoutingSolution> {
+    let mut sol = solution.clone();
+    let units = take_units(&mut sol, cx.customers);
+    let mut pending = Pending::new(units, k, sol.routes(), cx, deadline)?;
+
+    while !pending.is_empty() {
+        if deadline.passed() {
+            return None;
+        }
+        let changed = match pick(&pending) {
+            Some((u, choice)) => {
+                let unit = pending.remove(u);
+                Some(place(&mut sol, choice, unit))
+            }
+            None => match pending.remove(0) {
+                Unit::One(cid) if cx.open_route(cid) => {
+                    sol.routes_mut().push(vec![cid]);
+                    Some(sol.routes().len() - 1)
+                }
+                // A pair that may have a route of its own had that choice.
+                unit => {
+                    sol.unassigned_mut().extend(unit.customers());
+                    None
+                }
+            },
+        };
+        if let Some(r) = changed {
+            if !pending.refresh(r, &sol.routes()[r], cx, deadline) {
+                return None;
+            }
+        }
+    }
+
+    sol.recalculate(cx.distances, cx.customers);
+    Some(sol)
+}
+
+/// The route index that stands for a new route in a candidate.
+const NEW_ROUTE: usize = usize::MAX;
+
+/// Puts `unit` where `choice` says, or on a new route of its own; returns the route it is on.
+fn place(sol: &mut RoutingSolution, choice: Choice, unit: Unit) -> usize {
+    if choice.route == NEW_ROUTE {
+        sol.routes_mut().push(unit.customers().collect());
+        return sol.routes().len() - 1;
+    }
+    let route = &mut sol.routes_mut()[choice.route];
+    match unit {
+        Unit::One(cid) => route.insert(choice.pos, cid),
+        Unit::Pair { pickup, delivery } => {
+            // The delivery first: its position counts the route as it stands.
+            route.insert(choice.delivery_pos, delivery);
+            route.insert(choice.pos, pickup);
+        }
+    }
+    choice.route
 }
 
 /// Greedy insertion: inserts each unassigned customer at its cheapest position.
@@ -331,8 +482,6 @@ impl RepairOperator<RoutingSolution> for GreedyInsertion {
         _rng: &mut R,
         deadline: &Deadline,
     ) -> Option<RoutingSolution> {
-        let mut sol = solution.clone();
-        let unassigned = std::mem::take(sol.unassigned_mut());
         let cx = Context {
             distances: &self.distances,
             customers: &self.customers,
@@ -341,73 +490,19 @@ impl RepairOperator<RoutingSolution> for GreedyInsertion {
             kind: self.kind,
             route_cost: self.route_cost,
         };
-        let mut pending = Pending::new(unassigned, 1, sol.routes(), &cx, deadline)?;
-
-        while !pending.is_empty() {
-            if deadline.passed() {
-                return None;
-            }
-            // Find the unassigned customer with the cheapest insertion
-            let mut best_cust_idx = 0;
-            let mut best_route = 0;
-            let mut best_pos = 0;
-            let mut best_cost = f64::INFINITY;
-            let mut found = false;
-
-            for (u, costs) in pending.leading.iter().enumerate() {
-                // A route of its own is a candidate at its price.
-                if let Some(choice) = costs.first() {
-                    if choice.cost < best_cost {
-                        best_cost = choice.cost;
-                        best_cust_idx = u;
-                        best_route = choice.route;
-                        best_pos = choice.pos;
-                        found = true;
+        place_all(solution, &cx, 1, deadline, |pending| {
+            // The cheapest choice of any unit (a route of its own is one, at its price); the
+            // first unit among equals.
+            let mut best: Option<(usize, Choice)> = None;
+            for (u, choices) in pending.leading.iter().enumerate() {
+                if let Some(&choice) = choices.first() {
+                    if best.is_none_or(|(_, b)| choice.cost < b.cost) {
+                        best = Some((u, choice));
                     }
                 }
             }
-
-            let changed = if !found {
-                // No feasible insertion — open a route for the first unassigned
-                // customer, or leave it unassigned if even that arrives late.
-                let cid = pending.remove(0);
-                if cx.open_route(cid) {
-                    sol.routes_mut().push(vec![cid]);
-                    Some(sol.routes().len() - 1)
-                } else {
-                    sol.unassigned_mut().push(cid);
-                    None
-                }
-            } else {
-                let cid = pending.remove(best_cust_idx);
-                place(&mut sol, best_route, best_pos, cid);
-                Some(if best_route == NEW_ROUTE {
-                    sol.routes().len() - 1
-                } else {
-                    best_route
-                })
-            };
-            if let Some(r) = changed {
-                if !pending.refresh(r, &sol.routes()[r], &cx, deadline) {
-                    return None;
-                }
-            }
-        }
-
-        sol.recalculate(&self.distances, &self.customers);
-        Some(sol)
-    }
-}
-
-/// The route index that stands for a new route in a candidate.
-const NEW_ROUTE: usize = usize::MAX;
-
-/// Puts `cid` at `pos` of route `route`, or on a new route of its own.
-fn place(sol: &mut RoutingSolution, route: usize, pos: usize, cid: usize) {
-    if route == NEW_ROUTE {
-        sol.routes_mut().push(vec![cid]);
-    } else {
-        sol.routes_mut()[route].insert(pos, cid);
+            best
+        })
     }
 }
 
@@ -481,8 +576,6 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
         _rng: &mut R,
         deadline: &Deadline,
     ) -> Option<RoutingSolution> {
-        let mut sol = solution.clone();
-        let unassigned = std::mem::take(sol.unassigned_mut());
         let cx = Context {
             distances: &self.distances,
             customers: &self.customers,
@@ -491,78 +584,34 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
             kind: self.kind,
             route_cost: self.route_cost,
         };
-        let mut pending = Pending::new(unassigned, self.k, sol.routes(), &cx, deadline)?;
-
-        while !pending.is_empty() {
-            if deadline.passed() {
-                return None;
-            }
+        place_all(solution, &cx, self.k, deadline, |pending| {
+            let mut best: Option<(usize, Choice)> = None;
             let mut best_regret = f64::NEG_INFINITY;
-            let mut best_cust_idx = 0;
-            let mut best_route = 0;
-            let mut best_pos = 0;
-            let mut found = false;
-
-            for (u, costs) in pending.leading.iter().enumerate() {
-                // The customer's cheapest choices, a route of its own among them at its price.
-                if costs.is_empty() {
+            for (u, choices) in pending.leading.iter().enumerate() {
+                // The unit's cheapest choices, a route of its own among them at its price.
+                let Some(&cheapest) = choices.first() else {
                     continue;
-                }
-
-                let best_cost = costs[0].cost;
+                };
                 // Regret = sum of differences between k-th best and best
-                let regret: f64 = costs
+                let regret: f64 = choices
                     .iter()
                     .skip(1)
                     .take(self.k - 1)
-                    .map(|c| c.cost - best_cost)
+                    .map(|c| c.cost - cheapest.cost)
                     .sum();
-
                 // If fewer than k routes available, use large regret (prioritize)
-                let regret = if costs.len() < self.k {
+                let regret = if choices.len() < self.k {
                     regret + f64::MAX / 2.0
                 } else {
                     regret
                 };
-
                 if regret > best_regret {
                     best_regret = regret;
-                    best_cust_idx = u;
-                    best_route = costs[0].route;
-                    best_pos = costs[0].pos;
-                    found = true;
+                    best = Some((u, cheapest));
                 }
             }
-
-            let changed = if !found {
-                // Open a route for the first unassigned customer, or leave it
-                // unassigned if even that arrives late.
-                let cid = pending.remove(0);
-                if cx.open_route(cid) {
-                    sol.routes_mut().push(vec![cid]);
-                    Some(sol.routes().len() - 1)
-                } else {
-                    sol.unassigned_mut().push(cid);
-                    None
-                }
-            } else {
-                let cid = pending.remove(best_cust_idx);
-                place(&mut sol, best_route, best_pos, cid);
-                Some(if best_route == NEW_ROUTE {
-                    sol.routes().len() - 1
-                } else {
-                    best_route
-                })
-            };
-            if let Some(r) = changed {
-                if !pending.refresh(r, &sol.routes()[r], &cx, deadline) {
-                    return None;
-                }
-            }
-        }
-
-        sol.recalculate(&self.distances, &self.customers);
-        Some(sol)
+            best
+        })
     }
 }
 
@@ -632,20 +681,26 @@ mod tests {
             let mut routes: Vec<Vec<usize>> = (0..6).map(|r| vec![2 * r + 1, 2 * r + 2]).collect();
             let k = 1 + round % 4;
             let deadline = Deadline::start(None);
-            let mut pending =
-                Pending::new((13..=n).collect(), k, &routes, &cx, &deadline).expect("no deadline");
+            let mut pending = Pending::new(
+                (13..=n).map(Unit::One).collect(),
+                k,
+                &routes,
+                &cx,
+                &deadline,
+            )
+            .expect("no deadline");
             while !pending.is_empty() {
-                for u in 0..pending.ids.len() {
-                    let cid = pending.ids[u];
+                for u in 0..pending.units.len() {
+                    let unit = pending.units[u];
                     let mut row: Vec<(f64, usize, usize)> = routes
                         .iter()
                         .enumerate()
                         .filter_map(|(r, route)| {
-                            let (pos, cost) = cx.in_route(route, cx.load(route), cid)?;
-                            Some((cost, r, pos))
+                            let slot = cx.in_route(route, cx.load(route), unit)?;
+                            Some((slot.cost, r, slot.pos))
                         })
                         .collect();
-                    row.extend(cx.new_route_cost(cid).map(|cost| (cost, NEW_ROUTE, 0)));
+                    row.extend(cx.new_route_cost(unit).map(|cost| (cost, NEW_ROUTE, 0)));
                     row.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite costs"));
                     ties += row.windows(2).filter(|w| w[0].0 == w[1].0).count();
                     row.truncate(k);
@@ -653,13 +708,15 @@ mod tests {
                         .iter()
                         .map(|c| (c.cost, c.route, c.pos))
                         .collect();
-                    assert_eq!(kept, row, "round {round}, customer {cid}");
+                    assert_eq!(kept, row, "round {round}, {unit:?}");
                 }
                 // Any customer to any of its choices: a repair's own order is one of many.
-                let u = rng.random_range(0..pending.ids.len() as u64) as usize;
+                let u = rng.random_range(0..pending.units.len() as u64) as usize;
                 let at = rng.random_range(0..pending.leading[u].len() as u64) as usize;
                 let choice = pending.leading[u][at];
-                let cid = pending.remove(u);
+                let Unit::One(cid) = pending.remove(u) else {
+                    unreachable!("no pairs in this instance");
+                };
                 let r = if choice.route == NEW_ROUTE {
                     routes.push(vec![cid]);
                     routes.len() - 1
@@ -764,7 +821,7 @@ mod tests {
         regret: bool,
     ) -> RoutingSolution {
         let mut sol = solution.clone();
-        let mut unassigned = std::mem::take(sol.unassigned_mut());
+        let mut units = take_units(&mut sol, customers);
         let cx = Context {
             distances,
             customers,
@@ -773,64 +830,57 @@ mod tests {
             kind: InstanceKind::of(customers, limits),
             route_cost: 0.0,
         };
-        while !unassigned.is_empty() {
-            let mut best = (f64::NEG_INFINITY, 0, 0, 0, false);
+        while !units.is_empty() {
+            let mut best: (f64, usize, Option<Choice>) = (f64::NEG_INFINITY, 0, None);
             let mut best_cost = f64::INFINITY;
-            for (u, &cid) in unassigned.iter().enumerate() {
-                let mut costs: Vec<(usize, usize, f64)> = Vec::new();
+            for (u, &unit) in units.iter().enumerate() {
+                let mut costs: Vec<Choice> = Vec::new();
                 for (ri, route) in sol.routes().iter().enumerate() {
-                    if let Some((pos, cost)) = cx.in_route(route, cx.load(route), cid) {
-                        costs.push((ri, pos, cost));
+                    if let Some(slot) = cx.in_route(route, cx.load(route), unit) {
+                        costs.push(Choice::at(ri, slot));
                     }
                 }
-                if let Some(cost) = cx.new_route_cost(cid) {
-                    costs.push((NEW_ROUTE, 0, cost));
+                if let Some(cost) = cx.new_route_cost(unit) {
+                    costs.push(Choice {
+                        route: NEW_ROUTE,
+                        pos: 0,
+                        delivery_pos: 0,
+                        cost,
+                    });
                 }
                 if regret {
-                    costs.sort_by(|a, b| a.2.partial_cmp(&b.2).expect("no NaN"));
+                    costs.sort_by(|a, b| a.cost.partial_cmp(&b.cost).expect("no NaN"));
                     if costs.is_empty() {
                         continue;
                     }
-                    let first = costs[0].2;
-                    let mut score: f64 = costs.iter().skip(1).take(1).map(|c| c.2 - first).sum();
+                    let first = costs[0].cost;
+                    let mut score: f64 = costs.iter().skip(1).take(1).map(|c| c.cost - first).sum();
                     if costs.len() < 2 {
                         score += f64::MAX / 2.0;
                     }
                     if score > best.0 {
-                        best = (score, u, costs[0].0, costs[0].1, true);
+                        best = (score, u, Some(costs[0]));
                     }
                 } else {
-                    // Existing routes first (the first of equal cost), then a route of its own.
-                    let mut existing: Option<(usize, usize, f64)> = None;
-                    for &(ri, pos, cost) in costs.iter().filter(|c| c.0 != NEW_ROUTE) {
-                        if existing.is_none_or(|e| cost < e.2) {
-                            existing = Some((ri, pos, cost));
-                        }
-                    }
-                    if let Some((ri, pos, cost)) = existing {
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best = (0.0, u, ri, pos, true);
-                        }
-                    }
-                    if let Some(&(_, _, cost)) = costs.iter().find(|c| c.0 == NEW_ROUTE) {
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best = (0.0, u, NEW_ROUTE, 0, true);
+                    // Existing routes first (the first of equal cost), then a route of its own:
+                    // the order they were collected in.
+                    for &choice in &costs {
+                        if choice.cost < best_cost {
+                            best_cost = choice.cost;
+                            best = (0.0, u, Some(choice));
                         }
                     }
                 }
             }
-            if !best.4 {
-                let cid = unassigned.remove(0);
-                if cx.open_route(cid) {
-                    sol.routes_mut().push(vec![cid]);
-                } else {
-                    sol.unassigned_mut().push(cid);
+            match best.2 {
+                None => match units.remove(0) {
+                    Unit::One(cid) if cx.open_route(cid) => sol.routes_mut().push(vec![cid]),
+                    unit => sol.unassigned_mut().extend(unit.customers()),
+                },
+                Some(choice) => {
+                    let unit = units.remove(best.1);
+                    place(&mut sol, choice, unit);
                 }
-            } else {
-                let cid = unassigned.remove(best.1);
-                place(&mut sol, best.2, best.3, cid);
             }
         }
         sol.recalculate(distances, customers);
@@ -862,6 +912,97 @@ mod tests {
         }
         let dm = DistanceMatrix::from_customers(&customers);
         (customers, dm)
+    }
+
+    /// As [`random_instance`], with about two thirds of the customers in pickup-delivery pairs.
+    fn random_pairs(seed: u32, windows: bool) -> (Vec<Customer>, DistanceMatrix) {
+        let (mut customers, _) = random_instance(seed, windows);
+        let paired = (customers.len() - 1) / 3;
+        for k in 0..paired {
+            let (pickup, delivery) = (1 + 3 * k, 2 + 3 * k);
+            customers[pickup] = customers[pickup].clone().pickup_of(delivery);
+            let (x, y) = (customers[delivery].x(), customers[delivery].y());
+            let mut half = Customer::new(delivery, x, y, 0, 1.0).delivery_of(pickup);
+            if windows {
+                half = half.with_time_window(
+                    crate::models::TimeWindow::new(0.0, 150.0 + x * 2.0).expect("a window"),
+                );
+            }
+            customers[delivery] = half;
+        }
+        let dm = DistanceMatrix::from_customers(&customers);
+        (customers, dm)
+    }
+
+    /// The same on instances that mix pairs with single customers, from nothing built and from a
+    /// repaired plan with every third customer taken out -- which splits pairs.
+    #[test]
+    fn the_cached_repairs_place_pairs_where_the_plain_scan_places_them() {
+        let mut rng = u_numflow::random::create_rng(1);
+        let (mut left_out, mut nested, mut split) = (0, 0, 0);
+        for seed in 0..40u32 {
+            let (customers, dm) = random_pairs(seed, seed % 3 != 0);
+            let n = customers.len() - 1;
+            let capacity = 8 + (seed % 5) as i32 * 4;
+            let limits = if seed % 4 == 0 {
+                RouteLimits {
+                    max_distance: Some(260.0),
+                    ..RouteLimits::NONE
+                }
+            } else {
+                RouteLimits::NONE
+            };
+            let repair = |start: &RoutingSolution, regret: bool, rng: &mut _| {
+                if regret {
+                    RegretInsertion::new(dm.clone(), customers.clone(), capacity)
+                        .with_limits(limits)
+                        .repair(start, rng)
+                } else {
+                    GreedyInsertion::new(dm.clone(), customers.clone(), capacity)
+                        .with_limits(limits)
+                        .repair(start, rng)
+                }
+            };
+            let empty = RoutingSolution::new(vec![], (1..=n).collect(), &customers, &dm);
+            let mut broken = repair(&empty, false, &mut rng);
+            for c in (1..=n).step_by(3) {
+                if remove_customer(&mut broken, c) {
+                    broken.unassigned_mut().push(c);
+                    split += usize::from(customers[c].delivery_index().is_some());
+                }
+            }
+            for start in [&empty, &broken] {
+                for regret in [false, true] {
+                    let cached = repair(start, regret, &mut rng);
+                    let plain = plain_repair(start, &dm, &customers, capacity, &limits, regret);
+                    assert_eq!(cached.routes(), plain.routes(), "{regret} seed {seed}");
+                    assert_eq!(
+                        cached.unassigned(),
+                        plain.unassigned(),
+                        "{regret} seed {seed}"
+                    );
+                    assert_pairs_kept(&cached, &customers, &dm, capacity);
+                    let mut all: Vec<usize> = cached.routes().concat();
+                    left_out += cached.unassigned().len();
+                    all.extend(cached.unassigned());
+                    all.sort_unstable();
+                    assert_eq!(all, (1..=n).collect::<Vec<_>>(), "{regret} seed {seed}");
+                    nested += cached
+                        .routes()
+                        .iter()
+                        .flat_map(|r| r.windows(2))
+                        .filter(|w| {
+                            customers[w[0]].delivery_index().is_some()
+                                && customers[w[1]].delivery_index().is_some()
+                        })
+                        .count();
+                }
+            }
+        }
+        assert!(
+            left_out > 0 && nested > 0 && split > 0,
+            "left out {left_out}, nested {nested}, split {split}"
+        );
     }
 
     /// Both repairs place every customer where the repair priced against every route would, on
@@ -919,5 +1060,163 @@ mod tests {
         }
         // The instances do exercise a customer no route can take and more than a couple of routes.
         assert!(left_out && several_routes, "{left_out} {several_routes}");
+    }
+
+    // -- pickup-delivery pairs ---------------------------------------------
+
+    use crate::models::TimeWindow;
+
+    /// Three pairs on a line (and one off it): 1 -> 2, 3 -> 4 nested inside it, 5 -> 6.
+    fn pairs() -> (Vec<Customer>, DistanceMatrix) {
+        let customers = vec![
+            Customer::depot(0.0, 0.0),
+            Customer::new(1, 1.0, 0.0, 5, 0.0).pickup_of(2),
+            Customer::new(2, 3.0, 0.0, 0, 0.0).delivery_of(1),
+            Customer::new(3, 1.5, 0.0, 5, 0.0).pickup_of(4),
+            Customer::new(4, 2.5, 0.0, 0, 0.0).delivery_of(3),
+            Customer::new(5, 0.0, 2.0, 5, 0.0).pickup_of(6),
+            Customer::new(6, 0.0, 3.0, 0, 0.0).delivery_of(5),
+        ];
+        let dm = DistanceMatrix::from_customers(&customers);
+        (customers, dm)
+    }
+
+    /// Every route allowed, every pair whole in one route with the pickup first, and the vehicle
+    /// within `capacity` along each route.
+    fn assert_pairs_kept(
+        sol: &RoutingSolution,
+        customers: &[Customer],
+        dm: &DistanceMatrix,
+        capacity: i32,
+    ) {
+        for route in sol.routes() {
+            assert!(
+                route_feasible(route, 0, dm, customers, &RouteLimits::NONE),
+                "{route:?}"
+            );
+            assert!(route_peak_load(route, customers) <= capacity, "{route:?}");
+        }
+        for pickup in (1..customers.len()).filter(|&c| customers[c].delivery_index().is_some()) {
+            let delivery = customers[pickup].delivery_index().expect("a pickup");
+            let in_route = |c: usize| sol.routes().iter().position(|r| r.contains(&c));
+            let (a, b) = (in_route(pickup), in_route(delivery));
+            assert_eq!(a.is_some(), b.is_some(), "a pair is served whole: {sol:?}");
+            if let (Some(a), Some(b)) = (a, b) {
+                assert_eq!(a, b, "{sol:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pair_instances_place_a_whole_unassigned_pair() {
+        let (cust, dm) = pairs();
+        for greedy in [true, false] {
+            let sol = RoutingSolution::new(vec![vec![1, 2]], vec![3, 4], &cust, &dm);
+            let mut rng = u_numflow::random::create_rng(1);
+            let repaired = if greedy {
+                GreedyInsertion::new(dm.clone(), cust.clone(), 10).repair(&sol, &mut rng)
+            } else {
+                RegretInsertion::new(dm.clone(), cust.clone(), 10).repair(&sol, &mut rng)
+            };
+            assert!(repaired.unassigned().is_empty(), "{repaired:?}");
+            let total: usize = repaired.routes().iter().map(Vec::len).sum();
+            assert_eq!(total, 4);
+            assert_pairs_kept(&repaired, &cust, &dm, 10);
+        }
+    }
+
+    #[test]
+    fn a_half_left_in_a_route_is_taken_out_with_its_partner_and_returns() {
+        let (cust, dm) = pairs();
+        // The pickup 3 was removed; its delivery 4 is still in the route.
+        let sol = RoutingSolution::new(vec![vec![1, 4, 2, 5, 6]], vec![3], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(1);
+        for repaired in [
+            GreedyInsertion::new(dm.clone(), cust.clone(), 10).repair(&sol, &mut rng),
+            RegretInsertion::new(dm.clone(), cust.clone(), 10).repair(&sol, &mut rng),
+        ] {
+            assert!(repaired.unassigned().is_empty(), "{repaired:?}");
+            let total: usize = repaired.routes().iter().map(Vec::len).sum();
+            assert_eq!(total, 6);
+            assert_pairs_kept(&repaired, &cust, &dm, 10);
+        }
+    }
+
+    #[test]
+    fn a_pair_is_not_nested_where_the_vehicle_cannot_carry_both() {
+        let (cust, dm) = pairs();
+        // Nested in 1 -> 2 is the cheapest placement of 3 -> 4, but it carries 10 on a vehicle
+        // of 5; the pairs have to follow one another or take another route.
+        let sol = RoutingSolution::new(vec![vec![1, 2]], vec![3, 4], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(1);
+        for repaired in [
+            GreedyInsertion::new(dm.clone(), cust.clone(), 5).repair(&sol, &mut rng),
+            RegretInsertion::new(dm.clone(), cust.clone(), 5).repair(&sol, &mut rng),
+        ] {
+            assert!(repaired.unassigned().is_empty(), "{repaired:?}");
+            assert_pairs_kept(&repaired, &cust, &dm, 5);
+        }
+    }
+
+    #[test]
+    fn a_pair_no_route_can_serve_stays_unassigned_whole() {
+        let (mut cust, _) = pairs();
+        // The delivery of 5 -> 6 closes before the vehicle can get there.
+        cust[6] = Customer::new(6, 0.0, 3.0, 0, 0.0)
+            .delivery_of(5)
+            .with_time_window(TimeWindow::new(0.0, 0.5).expect("window"));
+        let dm = DistanceMatrix::from_customers(&cust);
+        let sol = RoutingSolution::new(vec![vec![1, 2]], vec![5, 6], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(1);
+        let repaired = GreedyInsertion::new(dm.clone(), cust.clone(), 10).repair(&sol, &mut rng);
+        let mut left = repaired.unassigned().to_vec();
+        left.sort_unstable();
+        assert_eq!(left, vec![5, 6]);
+        assert_eq!(repaired.routes(), &[vec![1, 2]]);
+    }
+
+    #[test]
+    fn a_pair_the_vehicle_cannot_carry_even_alone_stays_unassigned() {
+        let (cust, dm) = pairs();
+        // The pickup loads 5 on a vehicle of 4.
+        let sol = RoutingSolution::new(vec![], vec![1, 2], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(1);
+        let repaired = GreedyInsertion::new(dm.clone(), cust.clone(), 4).repair(&sol, &mut rng);
+        let mut left = repaired.unassigned().to_vec();
+        left.sort_unstable();
+        assert_eq!(left, vec![1, 2]);
+        assert_eq!(repaired.num_routes(), 0);
+    }
+
+    #[test]
+    fn a_new_route_is_priced_and_an_empty_one_is_no_way_round_the_price() {
+        let (cust, dm) = pairs();
+        // A route costs 1000 to open. Placing 1 -> 2 in the route of 5 -> 6 adds far less than
+        // that, and the empty route left by a destroy operator is no cheaper way to open one.
+        let sol = RoutingSolution::new(vec![vec![], vec![5, 6]], vec![1, 2], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(1);
+        for repaired in [
+            GreedyInsertion::new(dm.clone(), cust.clone(), 10)
+                .with_route_cost(1000.0)
+                .repair(&sol, &mut rng),
+            RegretInsertion::new(dm.clone(), cust.clone(), 10)
+                .with_route_cost(1000.0)
+                .repair(&sol, &mut rng),
+        ] {
+            assert_eq!(repaired.num_routes(), 1, "{repaired:?}");
+            assert!(repaired.unassigned().is_empty());
+            assert_pairs_kept(&repaired, &cust, &dm, 10);
+        }
+    }
+
+    #[test]
+    fn instances_without_pairs_repair_as_before() {
+        let (cust, dm) = setup();
+        let sol = RoutingSolution::new(vec![vec![1]], vec![2, 3, 4], &cust, &dm);
+        let mut rng = u_numflow::random::create_rng(42);
+        let repaired = GreedyInsertion::new(dm.clone(), cust.clone(), 100).repair(&sol, &mut rng);
+        // One route along the line, in either direction: 0 -> 4 -> 0.
+        assert_eq!(repaired.num_routes(), 1);
+        assert!((repaired.total_distance() - 8.0).abs() < 1e-10);
     }
 }

@@ -10,14 +10,22 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ### Added
 
-- `local_search::relocate_improve_within` and `local_search::exchange_improve_within`: the inter-route descents with a
-  `u_metaheur::Deadline`; they stop taking moves when it passes and return the (feasible) solution as it then stands.
-  `relocate_improve` and `exchange_improve` are these with no deadline.
+- Pickup-delivery pairs, in the Rust API and in the request (`customers[].delivery`, below). `Customer::pickup_of(delivery)` and `Customer::delivery_of(pickup)` name the two rows of a pair: the pickup's `demand` is loaded at its stop and unloaded at the delivery's. A route's load is then a profile that rises and falls along it, and what a vehicle's capacity has to cover is its highest point (`evaluation::route_peak_load`; without pairs it is the sum of the demands, as before). `RouteEvaluator::build_route` reports the load after each stop and a delivery visited before its pickup, `check_solution` reports a pair that is not on one route, and `route_feasible` / `route_eval` keep every pair whole and in order (`evaluation::pairs_ordered`), so every search that asks them -- the intra- and inter-route moves, route limiting, balancing -- leaves a pair intact. A request without pairs is answered bit for bit as before.
+- `nearest_neighbor`, `nearest_neighbor_tw`, `clarke_wright_savings` and `construct_by_depot` build routes of pairs (a pair goes to one depot), and `local_search::pair_relocate_improve` moves both stops of a pair together to the cheapest placement. On the Li & Lim pickup-and-delivery instances of 100 tasks (example `pdptw`), savings followed by pair relocation is on average 22 % above the best known distances and 3.6 vehicles over them, with no plan broken.
+- `fleet::limit_routes` (the route limit of `max_vehicles`) empties a route's pickup-delivery pairs and reinserts each pair as one unit -- the pickup before its delivery, in the route and at the positions that keep every window, limit and the vehicle's load along the way -- or leaves it unserved whole; plans without pairs are unchanged.
+- `GreedyInsertion` and `RegretInsertion` (the repair operators of the adaptive large neighbourhood search) place pickup-delivery pairs as units: a half a destroy operator left in a route comes out with its other half, and each pair goes, pickup first, at the cheapest position of any route (or a new route) that keeps the vehicle's load along the route, every window and every limit, or stays unassigned whole; instances without pairs repair exactly as before. On the Li & Lim instances of 100 tasks the search (300 iterations, a route worth 1000 in distance) ends on average 0.32 vehicles above the best known, against 3.61 for savings followed by pair relocation, with no unserved task and no violation. The `pdptw` example gained the method `alns`.
+- The plan checker's codes `pair_order` (`route`, `pickup`, `delivery`) and `pair_split` (`pickup`, `delivery`), and the .NET records `PlanViolation.PairOrder` / `PairSplit`; a response carries them once the request can state pairs.
+- The request takes pickup-delivery pairs: `customers[].delivery` on a pickup is the `id` of the customer that unloads it (the pickup's `demand` is what the pair carries; the delivery's own `demand` is 0). Every pair goes on one route, pickup first, within the vehicle's capacity at every stop; a route's `load` in `route_summaries` is its highest load along the way. `"nn"`, `"savings"` (which moves each pair to its cheapest place as part of the method) and `"alns"` plan pairs; `"ga"` refuses them, and `"savings"` and `"alns"` refuse a depot that lists several kinds of vehicle (`invalid_option`, `parameter` `method` / `vehicles`; `"nn"` takes any fleet). A `delivery` that names no customer, the customer itself, a customer with a `demand`, a customer that is a pickup too, or one that another pickup names already is refused (`invalid_option`; `duplicate_id` for the last); a pair whose pickup is too large for every vehicle is left out of the plan whole (`unassigned`). On the Li & Lim instances of 100 tasks through the request: `"savings"` +3.6 vehicles and +22.3 % distance over the best known, `"alns"` with `time_limit_ms: 3000` +0.2 and +0.8 %, every plan accepted by `check_vrp_solution`. The WebAssembly request types (`delivery?: number | null`), the C library and the .NET client (`Customer.Delivery`) carry the field.
+- `local_search::relocate_improve_within`, `exchange_improve_within`, `two_opt_improve_within` and
+  `or_opt_improve_within`: the descents with a `u_metaheur::Deadline`; they stop taking moves when it passes and return
+  the (feasible) solution or route as it then stands. The functions without `_within` are these with no deadline.
 - The ALNS destroy and repair operators (`ShawRemoval`, `WorstRemoval`, `GreedyInsertion`, `RegretInsertion`, and the
   `Destroy` / `Repair` enums) implement `destroy_within` / `repair_within`, which give up when the deadline passes.
 
 ### Changed
 
+- **Breaking** (Rust API): `ViolationType` gains the variants `PairOrder` and `PairSplit`; an exhaustive `match` over it needs arms. In .NET `PlanViolation` gains the records `PairOrder` and `PairSplit`.
+- **Breaking** (Rust API): `RouteLimits` gains the field `capacity` (`RouteLimits::of(vehicle)` fills it; a struct literal needs it or `..RouteLimits::NONE`). `route_feasible` and `route_eval` check it against the peak load of a route with pickup-delivery pairs -- changing the order of such a route can overload the vehicle although the demands add up the same -- and against nothing else, so a request without pairs plans exactly as before.
 - Requires u-numflow 0.17 and u-metaheur 0.20.
 - `"alns"` finishes about two to four times as many iterations in the same time on plans with many routes. A repair read and
   sorted every route's price for every pending customer before each placement, though a placement changes one route;
@@ -44,6 +52,9 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   search of an individual's education; the same runs return in about 0.6 s with `stop_reason: "time_limit"`. A run too
   short to finish an iteration returns its starting solution (a constructive route set improved by local search),
   not a worse one.
+- `config.time_limit_ms` did not bound the last local search over the plan either: on a route of hundreds of stops with
+  time windows, limits or pairs, where a move is checked against the whole route, 2-opt and Or-opt ran for seconds to
+  minutes after the search had stopped. It now takes at most a tenth of the limit.
 - `"alns"` on a large input was slow per iteration and then returned its starting solution however long it ran. An
   iteration priced every pending customer against every route again after each placement, and Shaw removal compared
   every assigned customer with every removed one; on 1,000 customers one iteration took about 0.6 s. The repairs now
