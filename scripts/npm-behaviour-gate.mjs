@@ -68,6 +68,19 @@ try {
 } catch (e) { refused = e }
 ok(refused && refused.code === 'invalid_option' && refused.parameter === 'config.population_size',
    'nn with population_size: ' + (refused ? refused.code + ' ' + refused.parameter : 'accepted'))
+// One place has one name, whatever the reason: a NaN and a string at the same
+// coordinate, in the problem and in the solution to check.
+{
+  const at = (call) => { try { call(); return 'accepted' } catch (e) { return e.code + ' ' + e.parameter } }
+  const place = (x) => at(() => m.solve_vrp({
+    depots: [depot], customers: [{ ...customers[0], x }], vehicles: two, method: 'nn' }))
+  ok(place(NaN) === 'value_not_finite customers[0].x', 'a NaN coordinate: ' + place(NaN))
+  ok(place('far') === 'malformed_input customers[0].x', 'a string coordinate: ' + place('far'))
+  const routes = (entry) => at(() => m.check_vrp_solution(
+    { depots: [depot], customers, vehicles: two, method: 'nn' }, { routes: [[entry]] }))
+  ok(routes(NaN) === 'value_not_finite solution.routes[0]', 'a NaN visit: ' + routes(NaN))
+  ok(routes('a') === 'malformed_input solution.routes[0]', 'a string visit: ' + routes('a'))
+}
 // The time limit holds in WebAssembly too: a budget far longer than the
 // limit ends on the clock (performance.now()), not on the budget -- on
 // sixty customers, which neither search finishes within a millisecond.

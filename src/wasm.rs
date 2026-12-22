@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 use crate::service::{
-    self, InputConfig, InputCustomer, InputDepot, InputSolution, InputVehicle, ServiceError,
+    self, Arg, InputConfig, InputCustomer, InputDepot, InputSolution, InputVehicle, ServiceError,
 };
 
 // ============================================================================
@@ -144,7 +144,11 @@ fn find_non_finite(value: &JsValue, parameter: &str, allow_nan: bool) -> Option<
     for entry in js_sys::Object::entries(object).iter() {
         let pair: js_sys::Array = wasm_bindgen::JsCast::unchecked_into(entry);
         let key = pair.get(0).as_string().unwrap_or_default();
-        let inner = find_non_finite(&pair.get(1), &format!("{parameter}.{key}"), allow_nan);
+        let inner = find_non_finite(
+            &pair.get(1),
+            &service::field_path(parameter, &key),
+            allow_nan,
+        );
         if inner.is_some() {
             return inner;
         }
@@ -154,7 +158,8 @@ fn find_non_finite(value: &JsValue, parameter: &str, allow_nan: bool) -> Option<
 
 /// Deserialize a native JS value, rejecting JSON strings with an actionable
 /// message and prefixing the offending parameter name to any serde error.
-fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Result<T, JsValue> {
+fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, arg: Arg) -> Result<T, JsValue> {
+    let param = arg.name();
     let refuse = |message: String| js_err(ServiceError::malformed_input(param, message));
     if value.as_string().is_some() {
         return Err(refuse(format!(
@@ -162,7 +167,10 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
              pass the value directly, not JSON.stringify(...)"
         )));
     }
-    if let Some(found) = find_non_finite(&value, param, false) {
+    if let Some(mut found) = find_non_finite(&value, arg.root(), false) {
+        if found.parameter.is_empty() {
+            found.parameter.push_str(param);
+        }
         return Err(js_err(ServiceError::value_not_finite(
             found.message(),
             found.fields(),
@@ -173,7 +181,7 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
     // through serde_json::Value so the strict wire schema is enforced.
     let json: serde_json::Value =
         serde_wasm_bindgen::from_value(value).map_err(|e| refuse(format!("{param}: {e}")))?;
-    from_json(json, param).map_err(js_err)
+    from_json(json, arg).map_err(js_err)
 }
 
 /// The half of [`from_js`] that enforces the wire schema, apart from the
@@ -182,9 +190,9 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, param: &str) -> Resul
 /// [`service::failure_site`].
 fn from_json<T: serde::de::DeserializeOwned>(
     json: serde_json::Value,
-    param: &str,
+    arg: Arg,
 ) -> Result<T, ServiceError> {
-    serde_path_to_error::deserialize(json).map_err(|e| service::malformed_at(param, &e))
+    serde_path_to_error::deserialize(json).map_err(|e| service::malformed_at(arg, &e))
 }
 
 // ============================================================================
@@ -252,8 +260,8 @@ pub fn check_vrp_solution(
     #[wasm_bindgen(unchecked_param_type = "VrpInput")] problem: JsValue,
     #[wasm_bindgen(unchecked_param_type = "InputSolution")] solution: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let input: VrpInput = from_js(problem, "problem")?;
-    let solution: InputSolution = from_js(solution, "solution")?;
+    let input: VrpInput = from_js(problem, Arg::Request("problem"))?;
+    let solution: InputSolution = from_js(solution, Arg::Part("solution"))?;
     let config = input.config.unwrap_or_default();
     let output = service::check(
         &service::ProblemInput {
@@ -331,7 +339,7 @@ pub fn codes() -> Result<JsValue, JsValue> {
 pub fn solve_vrp(
     #[wasm_bindgen(unchecked_param_type = "VrpInput")] problem: JsValue,
 ) -> Result<JsValue, JsValue> {
-    let input: VrpInput = from_js(problem, "problem")?;
+    let input: VrpInput = from_js(problem, Arg::Request("problem"))?;
     let config = input.config.unwrap_or_default();
 
     let start = web_time();
@@ -430,7 +438,7 @@ mod path_tests {
                 { "id": 1, "x": 1.0, "y": 2.0 },
                 { "id": 2, "x": "far", "y": 0.0 }
             ]),
-            "customers",
+            super::Arg::Part("customers"),
         )
         .err()
         .expect("a string is not a number");
@@ -460,7 +468,7 @@ mod path_tests {
     fn solve(
         problem: serde_json::Value,
     ) -> Result<crate::service::VrpOutput, crate::service::ServiceError> {
-        let input: super::VrpInput = super::from_json(problem, "problem")?;
+        let input: super::VrpInput = super::from_json(problem, super::Arg::Request("problem"))?;
         crate::service::solve(
             &crate::service::ProblemInput {
                 depots: &crate::service::depot_points(&input.depots),

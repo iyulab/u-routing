@@ -234,7 +234,7 @@ fn parse_request<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, Servic
     let mut deserializer = serde_json::Deserializer::from_str(json);
     let input: T = serde_path_to_error::deserialize(&mut deserializer).map_err(|e| {
         if e.inner().is_data() {
-            service::malformed_at("request", &e)
+            service::malformed_at(service::Arg::Request("request"), &e)
         } else {
             // Not JSON: there is no field to name.
             ServiceError::malformed_input("request", format!("Invalid JSON: {}", e.inner()))

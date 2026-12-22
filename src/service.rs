@@ -237,14 +237,49 @@ impl std::fmt::Display for ServiceError {
     }
 }
 
-/// Where in the argument `param` a request stopped deserializing, as the
+/// What an argument is to the request, which decides how a refusal names a
+/// place inside it. Every reason names one place the same way.
+#[derive(Clone, Copy)]
+pub(crate) enum Arg {
+    /// An object whose fields are the request's own: a place is named from the
+    /// field down (`customers[0].id`).
+    Request(&'static str),
+    /// One part of the request beside the others: a place is named from the
+    /// argument down (`solution.routes[0]`).
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    Part(&'static str),
+}
+
+impl Arg {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Arg::Request(name) | Arg::Part(name) => name,
+        }
+    }
+
+    /// What the path to a place inside the argument starts from.
+    pub(crate) fn root(self) -> &'static str {
+        match self {
+            Arg::Request(_) => "",
+            Arg::Part(name) => name,
+        }
+    }
+}
+
+/// The name of the field `key` of the object at `path`.
+pub(crate) fn field_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+/// Where in the argument `arg` a request stopped deserializing, as the
 /// refusal reports it: the field (`customers[1].x`, `config.seed`) and, when
 /// the failure sits in an array, its position there. Both bindings name a
 /// malformed value this way.
-pub(crate) fn failure_site(
-    param: &str,
-    path: &serde_path_to_error::Path,
-) -> (String, Option<usize>) {
+pub(crate) fn failure_site(arg: Arg, path: &serde_path_to_error::Path) -> (String, Option<usize>) {
     use serde_path_to_error::Segment;
     let segments: Vec<&Segment> = path.iter().collect();
     let index = segments.iter().rev().find_map(|s| match s {
@@ -256,23 +291,20 @@ pub(crate) fn failure_site(
         Some(Segment::Seq { .. }) => &segments[..segments.len() - 1],
         _ => &segments[..],
     };
-    let mut name = String::new();
+    let mut name = arg.root().to_string();
     for segment in named {
         match segment {
             Segment::Seq { index } => name.push_str(&format!("[{index}]")),
             Segment::Map { key } | Segment::Enum { variant: key } => {
-                if !name.is_empty() {
-                    name.push('.');
-                }
-                name.push_str(key);
+                name = field_path(&name, key);
             }
             Segment::Unknown => name.push_str(".?"),
         }
     }
-    // A top-level array argument (`data[1][2]`) or a failure at the root
-    // (a missing field, a syntax error) is named by the argument itself.
-    if name.is_empty() || name.starts_with('[') {
-        name.insert_str(0, param);
+    // A failure at the root (a missing field, a syntax error) is named by the
+    // argument itself.
+    if name.is_empty() {
+        name.push_str(arg.name());
     }
     (name, index)
 }
@@ -280,10 +312,11 @@ pub(crate) fn failure_site(
 /// A refusal of a value that does not deserialize, at the place it stopped:
 /// `parameter` and, inside an array, `index` (see [`failure_site`]).
 pub(crate) fn malformed_at<E: std::fmt::Display>(
-    param: &str,
+    arg: Arg,
     error: &serde_path_to_error::Error<E>,
 ) -> ServiceError {
-    let (parameter, index) = failure_site(param, error.path());
+    let param = arg.name();
+    let (parameter, index) = failure_site(arg, error.path());
     let mut err = ServiceError::malformed_input(
         &parameter,
         format!("{param}: {}: {}", error.path(), error.inner()),
