@@ -8,6 +8,10 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-22
+
+The .NET client is `URouting` 0.26.0.
+
 ### Added
 
 - Pickup-delivery pairs, in the Rust API and in the request (`customers[].delivery`, below). `Customer::pickup_of(delivery)` and `Customer::delivery_of(pickup)` name the two rows of a pair: the pickup's `demand` is loaded at its stop and unloaded at the delivery's. A route's load is then a profile that rises and falls along it, and what a vehicle's capacity has to cover is its highest point (`evaluation::route_peak_load`; without pairs it is the sum of the demands, as before). `RouteEvaluator::build_route` reports the load after each stop and a delivery visited before its pickup, `check_solution` reports a pair that is not on one route, and `route_feasible` / `route_eval` keep every pair whole and in order (`evaluation::pairs_ordered`), so every search that asks them -- the intra- and inter-route moves, route limiting, balancing -- leaves a pair intact. A request without pairs is answered bit for bit as before.
