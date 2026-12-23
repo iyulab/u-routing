@@ -10,6 +10,12 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
+- `"alns"` starts its search ten times cooler on problems of distance alone (no time window, pickup-delivery pair or
+  vehicle fixed cost). It used to wander far above its savings start and often had not come back when the budget ended.
+  On twelve X instances of 100 to 1,000 customers (seeds 1-3) the mean gap to the best known cost falls from 1.47 % to
+  1.14 % at a tenth of the customary time and from 2.59 % to 1.53 % at a fiftieth; one instance of the twelve (X-n670)
+  is 1.1 points worse at the longer budget. A seeded run of such a problem gives another plan than before; every other
+  problem is answered as before.
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.

@@ -3399,15 +3399,21 @@ fn solve_alns(
         None => 500,
     };
     // Temperatures are multiples of the typical worsening of a candidate, so the
-    // distance unit of the instance does not matter; the run starts where that
-    // is accepted one time in three and cools geometrically to a hundredth of the
-    // start exactly when the iteration budget ends -- a schedule that never
-    // cools leaves the search a random walk to the last iteration.
+    // distance unit of the instance does not matter. They cool geometrically to
+    // a hundredth of the start exactly when the iteration budget ends -- a
+    // schedule that never cools leaves the search a random walk to the last
+    // iteration.
+    let start_temperature = alns_start_temperature(customers, route_cost);
     let (min_degree, max_degree) = alns_destroy_degrees(customers.len().saturating_sub(1));
     let mut alns_config = AlnsConfig::default()
         .with_max_iterations(max_iterations)
         .with_destroy_degree(min_degree, max_degree)
-        .with_relative_temperature(1.0, alns_cooling_rate(max_iterations, 0.01), 0.01, 20);
+        .with_relative_temperature(
+            start_temperature,
+            alns_cooling_rate(max_iterations, ALNS_COOLING),
+            start_temperature * ALNS_COOLING,
+            20,
+        );
     if let Some(seed) = seed(method, cfg)? {
         alns_config = alns_config.with_seed(seed);
     }
@@ -3454,6 +3460,30 @@ fn alns_destroy_degrees(customers: usize) -> (f64, f64) {
     (least, most)
 }
 
+/// The share of its start the ALNS temperature ends at.
+const ALNS_COOLING: f64 = 0.01;
+
+/// Where the ALNS temperature starts, as a multiple of the typical worsening of a candidate.
+///
+/// The search starts from the savings solution, and a candidate rebuilds up to a hundred customers,
+/// so its typical worsening is no small step. On distance alone the savings solution is within some
+/// percent of the best and has about as many routes as it needs: accepting that worsening one time
+/// in three (1) walks far above the start and comes back, if at all, as the budget ends, and a tenth
+/// of it is better. With time windows or pickup-delivery pairs the start has far more routes than
+/// needed, and with a fixed cost every route counts: emptying one takes solutions that are worse on
+/// the way, which only the warm start accepts.
+fn alns_start_temperature(customers: &[Customer], route_cost: f64) -> f64 {
+    let routes_to_empty = route_cost > 0.0
+        || customers.iter().any(|c| {
+            c.time_window().is_some() || c.delivery_index().is_some() || c.pickup_index().is_some()
+        });
+    if routes_to_empty {
+        1.0
+    } else {
+        0.1
+    }
+}
+
 /// The geometric cooling rate that takes a temperature to `floor` times its
 /// start over `iterations` iterations.
 fn alns_cooling_rate(iterations: usize, floor: f64) -> f64 {
@@ -3462,6 +3492,24 @@ fn alns_cooling_rate(iterations: usize, floor: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// The warm start is for problems with routes to empty -- a time window, a pair or a fixed
+    /// cost -- and the cool one for distance alone.
+    #[test]
+    fn alns_starts_warm_only_where_routes_must_be_emptied() {
+        let (plain, _) = test_customers(4);
+        assert_eq!(alns_start_temperature(&plain, 0.0), 0.1);
+        assert_eq!(alns_start_temperature(&plain, 5.0), 1.0);
+        let mut windowed = plain.clone();
+        windowed[2] = windowed[2]
+            .clone()
+            .with_time_window(crate::models::TimeWindow::new(0.0, 50.0).expect("a window"));
+        assert_eq!(alns_start_temperature(&windowed, 0.0), 1.0);
+        let mut paired = plain;
+        paired[1] = paired[1].clone().pickup_of(2);
+        paired[2] = paired[2].clone().delivery_of(1);
+        assert_eq!(alns_start_temperature(&paired, 0.0), 1.0);
+    }
+
     /// The cooling reaches the floor exactly when the budget ends, and is a
     /// rate the settings check accepts for any budget.
     #[test]

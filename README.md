@@ -188,10 +188,10 @@ time, `ga` and `alns` with `config.time_limit_ms: 20000` and, for `alns`, `confi
 
 | Instance (customers) | `savings` | `ga` | `alns` |
 |---|---|---|---|
-| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 2.1 % · 8.0 s |
-| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.8 % · 14 s |
-| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 3.2 % · 12 s |
-| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 6.2 % · 20 s |
+| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 1.8 % · 7.0 s |
+| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.5 % · 11 s |
+| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 2.8 % · 16 s |
+| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 5.9 % · 20 s |
 
 Up to about 800 customers `alns` with a raised `max_iterations` is the better of the two within these budgets. At
 1,000 customers neither search gets far from the constructive start in 20 s (more time does not change `ga`'s answer
@@ -215,7 +215,7 @@ instances: every answer feasible, and the mean gap to the best known total dista
 |---|---|---|---|
 | `nn` (22 instances¹) | +26.6 % | +42.9 % | 1 s |
 | `savings` | +5.5 % (`p` 4.1, `pr` 8.7) | +17.3 % | 2 s |
-| `alns` | +4.2 % (`p` 2.7, `pr` 7.8) | +14.8 % (`pr10`) | 8 s |
+| `alns` | +4.2 % (`p` 2.8, `pr` 7.4) | +14.5 % (`pr10`) | 8 s |
 
 ¹ `nn` takes the vehicles of a depot in order and leaves customers out on the other 11
 (each depot has only `count` vehicles). `ga` on four instances (`p01`, `p15`, `p18`, `pr02`)
