@@ -8,6 +8,16 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `config.stagnation_limit` (.NET `VrpConfig.StagnationLimit`), read by `"ga"`: how many generations may pass without a
+  better plan before the search stops (`stop_reason: "no_improvement"`). `0` never stops for a stall, so the search runs
+  on to `max_generations` or `time_limit_ms`. Left out, it is 50, as before.
+
+### Fixed
+
+- The TypeScript type of `available_methods().reads` names `"balance"`, which the list has carried since it was added.
+
 ### Changed
 
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at

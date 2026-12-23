@@ -348,7 +348,8 @@ solve_vrp({
 });
 ```
 
-**GA config** uses `population_size`, `max_generations`, `mutation_rate`, `elite_ratio`.
+**GA config** uses `population_size`, `max_generations`, `stagnation_limit`, `mutation_rate`,
+`elite_ratio`.
 **ALNS config** uses `max_iterations`. Both accept `seed` and `time_limit_ms`; every method reads
 `max_vehicles` and `balance`. A setting the request's `method` does not read is refused
 (`invalid_option`, naming the methods that do) rather than accepted and ignored.
@@ -360,7 +361,7 @@ import { available_methods } from '@iyulab/u-routing';
 
 const methods = available_methods();
 // [{ name: "nn", reads: ["max_vehicles", "balance"] }, { name: "savings", reads: ["max_vehicles", "balance"] },
-//  { name: "ga", reads: ["population_size", "max_generations", "mutation_rate", "elite_ratio", "seed", "time_limit_ms", "max_vehicles", "balance"] },
+//  { name: "ga", reads: ["population_size", "max_generations", "stagnation_limit", "mutation_rate", "elite_ratio", "seed", "time_limit_ms", "max_vehicles", "balance"] },
 //  { name: "alns", reads: ["max_iterations", "seed", "time_limit_ms", "max_vehicles", "balance"] }]
 const reads = (method, setting) =>
   methods.some((m) => m.name === method && m.reads.includes(setting));
@@ -611,6 +612,7 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 |---|---|---|---|
 | `population_size` | GA | >= 2 | 50 |
 | `max_generations` | GA | >= 1 | 200 |
+| `stagnation_limit` | GA | >= 0 (optional) — the generations that may pass without a better plan before the search stops; `0` never stops for a stall | 50 |
 | `mutation_rate` | GA | (0, 1] — outside is refused (`parameter_out_of_range`, `exclusive_min: 0`, `max: 1`) | 0.1 |
 | `elite_ratio` | GA | (0, 1) — outside is refused (`parameter_out_of_range`, `exclusive_min: 0`, `exclusive_max: 1`; 1 would make every individual an elite); must leave at least one elite in the population | 0.1 |
 | `max_iterations` | ALNS | >= 1 | 500 |
@@ -689,7 +691,7 @@ exposes them as `ErrorCode`, `Parameter`, `Index` and `Details`.
 `stop_reason` says why the method stopped: `"completed"` for `"nn"` and
 `"savings"`, which build the plan in one pass; `"iteration_limit"` when `"ga"`
 or `"alns"` spent its `max_generations` / `max_iterations`; `"no_improvement"`
-when `"ga"` went its stall budget without a better plan; `"time_limit"` when
+when `"ga"` went `stagnation_limit` generations without a better plan; `"time_limit"` when
 `time_limit_ms` ran out first.
 
 `unassigned` lists the customers (by `id`) that no route serves — for example

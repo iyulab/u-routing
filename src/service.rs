@@ -658,6 +658,12 @@ pub(crate) struct InputConfig {
     #[cfg_attr(feature = "wasm", tsify(optional))]
     #[cfg_attr(feature = "wasm", tsify(type = "number | null"))]
     max_generations: Option<i128>,
+    /// Generations GA may go without a better plan before it stops; 0 never
+    /// stops for a stall (default: 50).
+    #[serde(default, deserialize_with = "optional_whole")]
+    #[cfg_attr(feature = "wasm", tsify(optional))]
+    #[cfg_attr(feature = "wasm", tsify(type = "number | null"))]
+    stagnation_limit: Option<i128>,
     /// Mutation rate for GA in (0, 1] (default: 0.1).
     #[serde(default)]
     #[cfg_attr(feature = "wasm", tsify(optional))]
@@ -836,9 +842,10 @@ pub(crate) struct VrpOutput {
 /// The settings a request's `config` can carry, in the order of
 /// [`InputConfig`]'s fields. Which of them a method reads is
 /// [`Method::reads_setting`].
-pub(crate) const SETTINGS: [&str; 9] = [
+pub(crate) const SETTINGS: [&str; 10] = [
     "population_size",
     "max_generations",
+    "stagnation_limit",
     "mutation_rate",
     "elite_ratio",
     "max_iterations",
@@ -930,7 +937,7 @@ pub(crate) struct MethodInfo {
     #[cfg_attr(
         feature = "wasm",
         tsify(
-            type = "(\"population_size\" | \"max_generations\" | \"mutation_rate\" | \"elite_ratio\" | \"max_iterations\" | \"seed\" | \"time_limit_ms\" | \"max_vehicles\")[]"
+            type = "(\"population_size\" | \"max_generations\" | \"stagnation_limit\" | \"mutation_rate\" | \"elite_ratio\" | \"max_iterations\" | \"seed\" | \"time_limit_ms\" | \"max_vehicles\" | \"balance\")[]"
         )
     )]
     #[cfg_attr(
@@ -986,8 +993,8 @@ impl Method {
     /// one table both the refusal of a setting the method does not read and
     /// the published catalog ([`methods`]) come from.
     ///
-    /// - `population_size`, `max_generations`, `mutation_rate`, `elite_ratio`:
-    ///   the genetic algorithm.
+    /// - `population_size`, `max_generations`, `stagnation_limit`,
+    ///   `mutation_rate`, `elite_ratio`: the genetic algorithm.
     /// - `max_iterations`: ALNS.
     /// - `seed`, `time_limit_ms`: the two search methods (GA, ALNS).
     /// - `max_vehicles`: every method -- the fixed fleet all of them keep to.
@@ -995,9 +1002,8 @@ impl Method {
     fn reads_setting(self, setting: &str) -> bool {
         use Method::*;
         match setting {
-            "population_size" | "max_generations" | "mutation_rate" | "elite_ratio" => {
-                self == Genetic
-            }
+            "population_size" | "max_generations" | "stagnation_limit" | "mutation_rate"
+            | "elite_ratio" => self == Genetic,
             "max_iterations" => self == Alns,
             "seed" | "time_limit_ms" => matches!(self, Genetic | Alns),
             "max_vehicles" | "balance" => true,
@@ -2561,6 +2567,7 @@ fn refuse_unread_settings(method: Method, cfg: &InputConfig) -> Result<(), Servi
     let given = [
         cfg.population_size.is_some(),
         cfg.max_generations.is_some(),
+        cfg.stagnation_limit.is_some(),
         cfg.mutation_rate.is_some(),
         cfg.elite_ratio.is_some(),
         cfg.max_iterations.is_some(),
@@ -3288,6 +3295,15 @@ fn solve_ga(
         .with_max_generations(max_generations)
         .with_distinct_fitness(true)
         .with_parallel(false);
+    if let Some(n) = cfg.stagnation_limit {
+        // 0 turns the stall stop off, so no count is too small.
+        ga_config = ga_config.with_stagnation_limit(runner_count(
+            method,
+            "config.stagnation_limit",
+            n,
+            |_| Ok(()),
+        )?);
+    }
 
     // Rates, refused rather than clamped: a mutation rate in (0, 1]; an elite
     // ratio in (0, 1), since a ratio of 1 makes every individual an elite.
@@ -5919,6 +5935,7 @@ mod tests {
         let value = |setting: &str| match setting {
             "population_size" => json!(10),
             "max_generations" => json!(5),
+            "stagnation_limit" => json!(3),
             "mutation_rate" => json!(0.2),
             "elite_ratio" => json!(0.2),
             "max_iterations" => json!(20),
@@ -6023,6 +6040,14 @@ mod tests {
                 expected("config.max_iterations", "alns", 1.0, got as f64)
             );
         }
+        let config = InputConfig {
+            stagnation_limit: Some(-1),
+            ..quick("ga")
+        };
+        let mut below = expected("config.stagnation_limit", "ga", 0.0, -1.0);
+        let refusal = refused("ga", config);
+        below["max"] = refusal["max"].clone();
+        assert_eq!(refusal, below);
         let err = solve(
             &ProblemInput {
                 depots: &[(0.0, 0.0)],
@@ -6317,6 +6342,7 @@ mod tests {
         for field in [
             "population_size",
             "max_generations",
+            "stagnation_limit",
             "max_iterations",
             "seed",
             "max_vehicles",
@@ -7111,7 +7137,9 @@ mod oracle_tests {
         let names: Vec<String> = methods().into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["nn", "savings", "ga", "alns"]);
         let value = |setting: &str| match setting {
-            "population_size" | "max_generations" | "max_iterations" => json!(20),
+            "population_size" | "max_generations" | "stagnation_limit" | "max_iterations" => {
+                json!(20)
+            }
             "mutation_rate" | "elite_ratio" => json!(0.1),
             "seed" | "time_limit_ms" => json!(1000),
             "max_vehicles" => json!(5),

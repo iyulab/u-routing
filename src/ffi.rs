@@ -380,6 +380,17 @@ mod tests {
             ),
             "no_improvement"
         );
+        // How long a stall may last is the request's, and 0 lets it run on to
+        // its generation budget.
+        let stalled = |limit: u32| {
+            with(
+                "ga",
+                serde_json::json!({ "population_size": 20, "max_generations": 60, "seed": 1,
+                    "stagnation_limit": limit }),
+            )
+        };
+        assert_eq!(stalled(1), "no_improvement");
+        assert_eq!(stalled(0), "iteration_limit");
     }
 
     /// A solved plan, handed back as it came, checks clean; a broken one is a
