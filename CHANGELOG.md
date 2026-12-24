@@ -13,6 +13,10 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 - `alns::destroy::StringRemoval` (and `Destroy::Strings`): adjacent string removal (Christiaens & Vanden Berghe 2020) --
   strings of consecutive customers out of routes near each other, about ten customers an iteration whatever the size of
   the instance. `"alns"` uses it beside the other four removals.
+- `RoutingAlnsProblem` improves every candidate by a local search before it is accepted or not (`AlnsProblem::improve`):
+  a customer of a route the iteration changed moves next to one of its ten nearest customers in another route, changes
+  places with the customer there, or the two routes change tails (2-opt\*); then each route is reordered (2-opt, or-opt).
+  Every move keeps the capacity, windows, limits and pairs. With soft windows only the order within routes is searched.
 
 ### Changed
 
@@ -27,6 +31,11 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   settings, seeds 1-3) from 8.97 routes to 8.77 and by 0.4 % in distance where the routes are as many; on the Li & Lim
   instances of 100 tasks (300 iterations) the distance over the best known falls from 1.9 % to 1.6 % with the routes
   within 0.03 of what they were.
+- The local search changes every seeded `"alns"` run once more, for the better on every set measured (seeds 1-3, against
+  the same search without it at the same time): the twelve X instances from 0.92 % to 0.60 % at a tenth of the customary
+  time and from 1.53 % to 0.91 % at a fiftieth; Solomon's 56 from a mean gap of -1.7 % to -2.9 % with 8.7 routes instead
+  of 8.8; Cordeau's 33 multi-depot instances from 4.0 % to 3.3 %; Li & Lim's 56 (300 iterations) from 1.7 % to 1.0 %. An
+  iteration takes longer: runs of a given number of iterations took about a quarter more time on the first two.
 - `"alns"` starts its search ten times cooler on problems of distance alone (no time window, pickup-delivery pair or
   vehicle fixed cost). It used to wander far above its savings start and often had not come back when the budget ended.
   On twelve X instances of 100 to 1,000 customers (seeds 1-3) the mean gap to the best known cost falls from 1.47 % to

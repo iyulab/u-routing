@@ -5,12 +5,14 @@
 
 use rand::Rng;
 use u_metaheur::alns::AlnsProblem;
+use u_metaheur::Deadline;
 
 use crate::constructive::clarke_wright_savings;
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{lateness_bound, RouteLimits};
 use crate::models::{Customer, Vehicle};
 
+use super::improve::{nearest, Improver};
 use super::solution_repr::RoutingSolution;
 
 /// ALNS problem for capacitated vehicle routing.
@@ -52,12 +54,15 @@ pub struct RoutingAlnsProblem {
     route_cost: f64,
     /// The most the lateness of a complete solution can cost (0 with no soft window).
     lateness_bound: f64,
+    /// Every customer's nearest others.
+    near: Vec<Vec<usize>>,
 }
 
 impl RoutingAlnsProblem {
     /// Creates a new routing ALNS problem.
     pub fn new(customers: Vec<Customer>, distances: DistanceMatrix, capacity: i32) -> Self {
         let lateness_bound = lateness_bound(&customers, &distances);
+        let near = nearest(&distances, customers.len());
         Self {
             customers,
             distances,
@@ -65,6 +70,7 @@ impl RoutingAlnsProblem {
             limits: RouteLimits::NONE,
             route_cost: 0.0,
             lateness_bound,
+            near,
         }
     }
 
@@ -113,6 +119,33 @@ impl AlnsProblem for RoutingAlnsProblem {
         let unassigned: Vec<usize> = seed.unassigned().to_vec();
 
         RoutingSolution::new(routes, unassigned, &self.customers, &self.distances)
+    }
+
+    /// Local search on the routes the iteration changed: customers move, change places and routes
+    /// change tails between them and the routes of near customers, and then each is reordered.
+    fn improve(
+        &self,
+        mut candidate: RoutingSolution,
+        previous: &RoutingSolution,
+        deadline: &Deadline,
+    ) -> RoutingSolution {
+        // The order of a route with pairs decides its peak load, so the capacity is one of the
+        // limits here whether or not the caller put it there.
+        let limits = RouteLimits {
+            capacity: Some(self.capacity),
+            ..self.limits
+        };
+        let improver = Improver {
+            customers: &self.customers,
+            distances: &self.distances,
+            capacity: self.capacity,
+            limits: &limits,
+            route_cost: self.route_cost,
+        };
+        let routes = std::mem::take(candidate.routes_mut());
+        *candidate.routes_mut() = improver.improve(routes, previous.routes(), &self.near, deadline);
+        candidate.recalculate(&self.distances, &self.customers);
+        candidate
     }
 
     fn cost(&self, solution: &RoutingSolution) -> f64 {

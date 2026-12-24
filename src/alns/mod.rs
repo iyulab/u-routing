@@ -7,6 +7,7 @@
 //! - [`Destroy`] / [`Repair`] — every operator as one type, so a run adapts among them
 
 pub mod destroy;
+mod improve;
 mod portfolio;
 mod problem;
 pub mod repair;
