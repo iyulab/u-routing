@@ -13,6 +13,7 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.
+- Requires u-metaheur 0.21.
 
 ## [0.29.0] - 2026-12-22
 
