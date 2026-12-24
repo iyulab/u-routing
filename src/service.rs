@@ -13,7 +13,7 @@ use std::ops::{Bound, RangeBounds};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::alns::destroy::{RandomRemoval, RouteRemoval, ShawRemoval, WorstRemoval};
+use crate::alns::destroy::{RandomRemoval, RouteRemoval, ShawRemoval, StringRemoval, WorstRemoval};
 use crate::alns::repair::{GreedyInsertion, RegretInsertion};
 use crate::alns::{Destroy, Repair, RoutingAlnsProblem};
 use crate::assignment::{assign_types, RouteDemand, VehicleType};
@@ -3367,14 +3367,15 @@ fn solve_alns(
         .with_limits(limits)
         .with_route_cost(vehicle.fixed_cost_in_distance());
 
-    // The operator set of Ropke & Pisinger (2006): the search adapts among
-    // random, worst and related (Shaw) removal and greedy and regret-2
-    // insertion. Every insertion keeps time windows and the route limits.
+    // The operator set of Ropke & Pisinger (2006) -- random, worst and related
+    // (Shaw) removal, greedy and regret-2 insertion -- with route and string
+    // removal: the search adapts among them. Every insertion keeps time windows and the route limits.
     let destroy_ops = vec![
         Destroy::Random(RandomRemoval),
         Destroy::Worst(WorstRemoval::new(dm.clone())),
-        Destroy::Shaw(ShawRemoval::new(dm.clone(), customers.to_vec())),
+        Destroy::Shaw(ShawRemoval::new(dm.clone())),
         Destroy::Route(RouteRemoval),
+        Destroy::Strings(StringRemoval::new(dm.clone())),
     ];
     let route_cost = vehicle.fixed_cost_in_distance();
     let repair_ops = vec![

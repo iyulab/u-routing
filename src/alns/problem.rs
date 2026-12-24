@@ -201,7 +201,7 @@ mod tests {
         let (cust, dm) = setup();
         let capacity = 30;
         let problem = RoutingAlnsProblem::new(cust.clone(), dm.clone(), capacity);
-        let destroy_ops = vec![ShawRemoval::new(dm.clone(), cust.clone())];
+        let destroy_ops = vec![ShawRemoval::new(dm.clone())];
         let repair_ops = vec![RegretInsertion::new(dm, cust, capacity)];
         let config = AlnsConfig::default().with_max_iterations(200).with_seed(42);
 
@@ -262,7 +262,7 @@ mod tests {
         let destroy_ops = vec![
             Destroy::Random(RandomRemoval),
             Destroy::Worst(WorstRemoval::new(dm.clone())),
-            Destroy::Shaw(ShawRemoval::new(dm.clone(), customers.clone())),
+            Destroy::Shaw(ShawRemoval::new(dm.clone())),
             Destroy::Route(crate::alns::destroy::RouteRemoval),
         ];
         let repair_ops = vec![

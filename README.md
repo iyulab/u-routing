@@ -18,7 +18,7 @@ TSP, CVRP, and VRPTW variants.
 - **Time windows** — time-window Nearest Neighbor, Solomon (1987) I1 insertion, a time-window split for the GA, and every local-search move, savings merge and ALNS insertion gated on the windows
 - **Local search** — Intra-route 2-opt (Croes 1958), or-opt, 3-opt; inter-route Relocate (Or 1976) and 2-opt* (exchange of route tails, Potvin & Rousseau 1995) — all of them window-aware
 - **Genetic algorithm** — Prins (2004) hybrid GA: giant tour + split DP, a population seeded with the savings, sweep and (with time windows) Solomon I1 solutions, OX crossover, and mutation followed by local search (relocate, 2-opt*, 2-opt, or-opt) written back into the tour
-- **ALNS** — Random/Worst/Shaw removal + Greedy/Regret-k insertion (Ropke & Pisinger 2006)
+- **ALNS** — Random/Worst/Shaw/Route/String removal + Greedy/Regret-k insertion (Ropke & Pisinger 2006; string removal: Christiaens & Vanden Berghe 2020)
 
 ## Quick Start
 
@@ -104,7 +104,7 @@ u-routing
 ├── local_search/    2-opt, or-opt, 3-opt, Relocate, 2-opt*
 ├── fleet.rs         Fixed fleet: empty the lightest routes into the rest
 ├── ga/              Giant tour + Split DP (+ time windows) + education + GaProblem bridge
-├── alns/            Random/Worst/Shaw removal, Greedy/Regret insertion + AlnsProblem bridge
+├── alns/            Random/Worst/Shaw/Route/String removal, Greedy/Regret insertion + AlnsProblem bridge
 └── service.rs       The request/response contract the WebAssembly, C and .NET bindings share
 ```
 
@@ -132,13 +132,13 @@ known solution, by Solomon's classes; every answer checked feasible:
 
 | Class | Best known routes | `savings` routes / gap | `ga` routes / gap | `alns` routes / gap |
 |---|---|---|---|---|
-| C1 (9) | 10.0 | 13.4 / +25.8 % | 10.0 / +0.0 % | 10.1 / +0.5 % |
-| C2 (8) | 3.0 | 5.5 / +31.6 % | 3.0 / +0.0 % | 3.0 / +0.1 % |
-| R1 (12) | 11.9 | 18.2 / +16.8 % ¹ | 13.8 / −1.4 % | 13.9 / +1.0 % |
-| R2 (11) | 2.7 | 10.4 / +10.3 % | 5.5 / −6.9 % | 5.5 / −3.7 % |
-| RC1 (8) | 11.5 | 17.4 / +16.6 % | 13.4 / −0.2 % | 13.7 / +1.7 % |
-| RC2 (8) | 3.2 | 10.6 / +9.6 % | 6.3 / −8.8 % | 6.3 / −6.6 % |
-| all (56) | 7.2 | 12.9 / +18.0 % | 8.9 / −2.9 % | 9.0 / −1.1 % |
+| C1 (9) | 10.0 | 13.4 / +25.8 % | 10.0 / +0.0 % | 10.0 / +0.1 % |
+| C2 (8) | 3.0 | 5.5 / +31.6 % | 3.0 / +0.0 % | 3.2 / +0.1 % |
+| R1 (12) | 11.9 | 18.2 / +16.8 % ¹ | 13.8 / −1.4 % | 13.4 / −0.4 % |
+| R2 (11) | 2.7 | 10.4 / +10.3 % | 5.5 / −6.9 % | 5.4 / −4.6 % |
+| RC1 (8) | 11.5 | 17.4 / +16.6 % | 13.4 / −0.2 % | 13.5 / +1.9 % |
+| RC2 (8) | 3.2 | 10.6 / +9.6 % | 6.3 / −8.8 % | 6.0 / −6.8 % |
+| all (56) | 7.2 | 12.9 / +18.0 % | 8.9 / −2.9 % | 8.8 / −1.7 % |
 
 ¹ One `savings` run (r101) leaves a customer unassigned; no `ga` or `alns` run
 does. A negative gap comes with more routes than the best known solution —
@@ -149,8 +149,8 @@ runs; it took 1.7–3.1 s per instance on average by class (seed 1), `alns` 0.3 
 
 A vehicle `fixed_cost` makes the methods trade distance for routes — pass
 `{"fixed_cost":1000}` as the harness's `settings`. `alns` over all 56 instances
-(seeds 1–3) goes from 9.0 routes at −1.1 % to 8.0 routes at +1.2 % (best known
-7.2): R2 5.5 → 3.6 routes (best known 2.7), RC2 6.3 → 3.9 (3.2), C2 3.0 → 3.0
+(seeds 1–3) goes from 8.8 routes at −1.7 % to 7.9 routes at +0.4 % (best known
+7.2): R2 5.4 → 3.7 routes (best known 2.7), RC2 6.0 → 4.1 (3.2), C2 3.2 → 3.2
 (3.0), every answer feasible. Its search removes whole routes and prices a new
 route against every insertion, so the fixed cost decides how many routes it
 keeps. `ga` (seeds 1–3) goes from 8.9 routes at −2.9 % to 7.25 routes at
@@ -188,15 +188,15 @@ time, `ga` and `alns` with `config.time_limit_ms: 20000` and, for `alns`, `confi
 
 | Instance (customers) | `savings` | `ga` | `alns` |
 |---|---|---|---|
-| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 1.8 % · 7.0 s |
-| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.5 % · 11 s |
-| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 2.8 % · 16 s |
-| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 5.9 % · 20 s |
+| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 1.7 % · 7.4 s |
+| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.5 % · 10 s |
+| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 3.0 % · 14 s |
+| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 5.3 % · 11 s |
 
-Up to about 800 customers `alns` with a raised `max_iterations` is the better of the two within these budgets. At
-1,000 customers neither search gets far from the constructive start in 20 s (more time does not change `ga`'s answer
-in 60 s): `savings` is a seven-percent answer in a fifth of a second, and the search methods improve it by about one
-point. `alns` stops at its iteration limit (500 by default) before a time limit that was given to it, so give both
+`alns` with a raised `max_iterations` is the better of the two within these budgets, and at these sizes the 5,000
+iterations often end before the 20 s. At 1,000 customers neither gets far from the constructive start with them (more
+time does not change `ga`'s answer in 60 s). `alns` keeps improving with time: on the clock alone (240 s, `max_iterations`
+out of the way) it is at 1.5 % on X-n1001-k43. It stops at its iteration limit (500 by default) before a time limit that was given to it, so give both
 when the time is what you have.
 
 `examples/mdvrp.rs` measures the methods on Cordeau's multi-depot instances (`p01`–`p23`,
@@ -215,7 +215,7 @@ instances: every answer feasible, and the mean gap to the best known total dista
 |---|---|---|---|
 | `nn` (22 instances¹) | +26.6 % | +42.9 % | 1 s |
 | `savings` | +5.5 % (`p` 4.1, `pr` 8.7) | +17.3 % | 2 s |
-| `alns` | +4.2 % (`p` 2.8, `pr` 7.4) | +14.5 % (`pr10`) | 8 s |
+| `alns` | +3.8 % (`p` 2.5, `pr` 6.9) | +9.9 % (`pr10`) | 8 s |
 
 ¹ `nn` takes the vehicles of a depot in order and leaves customers out on the other 11
 (each depot has only `count` vehicles). `ga` on four instances (`p01`, `p15`, `p18`, `pr02`)
@@ -232,6 +232,7 @@ it.
 
 ## References
 
+- Christiaens, J. & Vanden Berghe, G. (2020). "Slack Induction by String Removals for Vehicle Routing Problems"
 - Clarke, G. & Wright, J.W. (1964). "Scheduling of Vehicles from a Central Depot to a Number of Delivery Points"
 - Croes, G.A. (1958). "A method for solving traveling salesman problems"
 - Or, I. (1976). "Traveling Salesman-Type Combinatorial Problems and Their Relation to the Logistics of Blood Banking"
@@ -602,8 +603,8 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 | Method | Routes over the best known | Distance over the best known | Time per instance |
 |---|---|---|---|
 | `"savings"` | +3.6 | +22.3 % | 4 ms |
-| `"alns"`, 300 iterations | +0.3 | +2.2 % | 0.9 s |
-| `"alns"`, `time_limit_ms: 3000` | +0.2 | +0.8 % | 3 s |
+| `"alns"`, 300 iterations | +0.3 | +1.8 % | 0.9 s |
+| `"alns"`, `time_limit_ms: 3000`, `max_iterations: 100000` | +0.2 | +0.3 % | 3 s |
 
 **Config constraints:**
 

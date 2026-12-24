@@ -8,14 +8,30 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `alns::destroy::StringRemoval` (and `Destroy::Strings`): adjacent string removal (Christiaens & Vanden Berghe 2020) --
+  strings of consecutive customers out of routes near each other, about ten customers an iteration whatever the size of
+  the instance. `"alns"` uses it beside the other four removals.
+
 ### Changed
 
+- **Breaking (Rust API)**: `ShawRemoval::new` takes the distances alone, and `Destroy` has the variant `Strings`.
+- `ShawRemoval` removes customers near each other. It added the inverse of a distance to the similarity of two demands,
+  so on coordinates in the tens or more it took customers of equal demand wherever they were, and which ones depended on
+  the unit of the distances; the same first customer also always took the same others with it. Relatedness is now the
+  distance, and the choice is drawn by rank, mostly among the nearest (Ropke & Pisinger 2006).
+- Every seeded `"alns"` run gives another plan than before, through these two. On twelve X instances of 100 to 1,000
+  customers (seeds 1-3) the mean gap to the best known cost falls from 1.14 % to 0.83 % at a tenth of the customary time
+  and from 1.53 % to 1.26 % at a fiftieth (these on top of the cooler start below); on Solomon's 56 instances (default
+  settings, seeds 1-3) from 8.97 routes to 8.77 and by 0.4 % in distance where the routes are as many; on the Li & Lim
+  instances of 100 tasks (300 iterations) the distance over the best known falls from 1.9 % to 1.6 % with the routes
+  within 0.03 of what they were.
 - `"alns"` starts its search ten times cooler on problems of distance alone (no time window, pickup-delivery pair or
   vehicle fixed cost). It used to wander far above its savings start and often had not come back when the budget ended.
   On twelve X instances of 100 to 1,000 customers (seeds 1-3) the mean gap to the best known cost falls from 1.47 % to
   1.14 % at a tenth of the customary time and from 2.59 % to 1.53 % at a fiftieth; one instance of the twelve (X-n670)
-  is 1.1 points worse at the longer budget. A seeded run of such a problem gives another plan than before; every other
-  problem is answered as before.
+  is 1.1 points worse at the longer budget. Every other problem starts as warm as before.
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.

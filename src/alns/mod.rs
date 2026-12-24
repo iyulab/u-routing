@@ -2,7 +2,7 @@
 //!
 //! - [`RoutingSolution`] — Lightweight solution representation for ALNS
 //! - [`RoutingAlnsProblem`] — [`AlnsProblem`](u_metaheur::alns::AlnsProblem) implementation
-//! - [`destroy`] — Destroy operators (random, worst, Shaw)
+//! - [`destroy`] — Destroy operators (random, worst, Shaw, route, strings)
 //! - [`repair`] — Repair operators (greedy insertion, regret insertion)
 //! - [`Destroy`] / [`Repair`] — every operator as one type, so a run adapts among them
 
