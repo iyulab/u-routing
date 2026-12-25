@@ -56,6 +56,7 @@ pub struct RoutingAlnsProblem {
     lateness_bound: f64,
     /// Every customer's nearest others.
     near: Vec<Vec<usize>>,
+    start: Option<RoutingSolution>,
 }
 
 impl RoutingAlnsProblem {
@@ -71,6 +72,7 @@ impl RoutingAlnsProblem {
             route_cost: 0.0,
             lateness_bound,
             near,
+            start: None,
         }
     }
 
@@ -89,12 +91,48 @@ impl RoutingAlnsProblem {
         self.limits = limits;
         self
     }
+
+    /// Starts the search from this plan instead of the savings solution.
+    pub fn with_start(mut self, start: RoutingSolution) -> Self {
+        self.start = Some(start);
+        self
+    }
+
+    pub(super) fn customers(&self) -> &[Customer] {
+        &self.customers
+    }
+
+    pub(super) fn distances(&self) -> &DistanceMatrix {
+        &self.distances
+    }
+
+    pub(super) fn capacity(&self) -> i32 {
+        self.capacity
+    }
+
+    pub(super) fn limits(&self) -> RouteLimits {
+        self.limits
+    }
+
+    /// No plan that serves every customer has fewer routes: the demand over the capacity. Pairs
+    /// unload on the way, so theirs says nothing.
+    pub(super) fn least_routes(&self) -> usize {
+        if self.customers.iter().any(|c| c.delivery_index().is_some()) {
+            return 1;
+        }
+        let demand: i64 = self.customers.iter().map(|c| i64::from(c.demand())).sum();
+        let capacity = i64::from(self.capacity.max(1));
+        usize::try_from((demand + capacity - 1) / capacity).map_or(1, |n| n.max(1))
+    }
 }
 
 impl AlnsProblem for RoutingAlnsProblem {
     type Solution = RoutingSolution;
 
     fn initial_solution<R: Rng>(&self, _rng: &mut R) -> RoutingSolution {
+        if let Some(start) = &self.start {
+            return start.clone();
+        }
         // Clarke-Wright savings: a good solution in a fraction of a second at any size, where a
         // nearest-neighbour tour is some 10 % worse on a map of a thousand customers and a search
         // too short to finish an iteration would hand it back as the answer. The routes keep

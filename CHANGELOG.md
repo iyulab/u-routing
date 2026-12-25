@@ -12,7 +12,11 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 - `alns::destroy::StringRemoval` (and `Destroy::Strings`): adjacent string removal (Christiaens & Vanden Berghe 2020) --
   strings of consecutive customers out of routes near each other, about ten customers an iteration whatever the size of
-  the instance. `"alns"` uses it beside the other four removals.
+  the instance.
+- `alns::repair::BlinkInsertion` (and `Repair::Blink`): greedy insertion that now and then passes over the best place
+  (same paper), with an optional limit on the number of routes.
+- `alns::fewer_routes`: looks for a plan with fewer routes than a given one by taking out a route whole and fitting its
+  customers into the rest; `RoutingAlnsProblem::with_start` starts the search from a plan of the caller's.
 - `RoutingAlnsProblem` improves every candidate by a local search before it is accepted or not (`AlnsProblem::improve`):
   a customer of a route the iteration changed moves next to one of its ten nearest customers in another route, changes
   places with the customer there, or the two routes change tails (2-opt\*); then each route is reordered (2-opt, or-opt).
@@ -20,27 +24,25 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
-- **Breaking (Rust API)**: `ShawRemoval::new` takes the distances alone, and `Destroy` has the variant `Strings`.
+- **Breaking (Rust API)**: `ShawRemoval::new` takes the distances alone, `Destroy` has the variant `Strings` and
+  `Repair` the variant `Blink`.
 - `ShawRemoval` removes customers near each other. It added the inverse of a distance to the similarity of two demands,
   so on coordinates in the tens or more it took customers of equal demand wherever they were, and which ones depended on
   the unit of the distances; the same first customer also always took the same others with it. Relatedness is now the
   distance, and the choice is drawn by rank, mostly among the nearest (Ropke & Pisinger 2006).
-- Every seeded `"alns"` run gives another plan than before, through these two. On twelve X instances of 100 to 1,000
-  customers (seeds 1-3) the mean gap to the best known cost falls from 1.14 % to 0.83 % at a tenth of the customary time
-  and from 1.53 % to 1.26 % at a fiftieth (these on top of the cooler start below); on Solomon's 56 instances (default
-  settings, seeds 1-3) from 8.97 routes to 8.77 and by 0.4 % in distance where the routes are as many; on the Li & Lim
-  instances of 100 tasks (300 iterations) the distance over the best known falls from 1.9 % to 1.6 % with the routes
-  within 0.03 of what they were.
-- The local search changes every seeded `"alns"` run once more, for the better on every set measured (seeds 1-3, against
-  the same search without it at the same time): the twelve X instances from 0.92 % to 0.60 % at a tenth of the customary
-  time and from 1.53 % to 0.91 % at a fiftieth; Solomon's 56 from a mean gap of -1.7 % to -2.9 % with 8.7 routes instead
-  of 8.8; Cordeau's 33 multi-depot instances from 4.0 % to 3.3 %; Li & Lim's 56 (300 iterations) from 1.7 % to 1.0 %. An
-  iteration takes longer: runs of a given number of iterations took about a quarter more time on the first two.
-- `"alns"` starts its search ten times cooler on problems of distance alone (no time window, pickup-delivery pair or
-  vehicle fixed cost). It used to wander far above its savings start and often had not come back when the budget ended.
-  On twelve X instances of 100 to 1,000 customers (seeds 1-3) the mean gap to the best known cost falls from 1.47 % to
-  1.14 % at a tenth of the customary time and from 2.59 % to 1.53 % at a fiftieth; one instance of the twelve (X-n670)
-  is 1.1 points worse at the longer budget. Every other problem starts as warm as before.
+- `"alns"` is another search: string removal and insertion with blinks alone, with the local search on every candidate,
+  started from a temperature that is a share of the plan's cost per leg. Where a vehicle has a fixed cost, a tenth of the
+  budget first empties routes. **Every seeded run gives another plan than before.** Against 0.29.0 at equal time
+  (seeds 1-3, every answer feasible):
+
+  | Instances | Time each | 0.29.0 | Now |
+  |---|---|---|---|
+  | X, 302 to 1,000 customers (4) | 10 s | 3.1 % over the best known cost | 1.1 % |
+  | Solomon (56) | 1 s | 8.75 routes, 1.9 % under the best known distance | 8.62 routes, 3.2 % under |
+  | Solomon, fixed cost 1000 (56) | 1 s | 7.90 routes, cost 8,928 | 7.66 routes, cost 8,671 |
+  | Li & Lim, 100 tasks (56) | 1 s | 7.42 routes, 1.9 % over the best known distance | 7.35 routes, 0.4 % over |
+  | Cordeau, several depots (33) | 1 s | 3.8 % over the best known distance | 3.6 % over |
+- `"alns"` makes 2,000 iterations by default instead of 500; each is shorter.
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.

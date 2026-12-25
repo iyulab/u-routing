@@ -11,7 +11,7 @@ use u_metaheur::alns::{DestroyOperator, RepairOperator};
 use u_metaheur::Deadline;
 
 use super::destroy::{RandomRemoval, RouteRemoval, ShawRemoval, StringRemoval, WorstRemoval};
-use super::repair::{GreedyInsertion, RegretInsertion};
+use super::repair::{BlinkInsertion, GreedyInsertion, RegretInsertion};
 use super::solution_repr::RoutingSolution;
 
 /// One of the destroy operators.
@@ -77,6 +77,8 @@ pub enum Repair {
     Greedy(GreedyInsertion),
     /// [`RegretInsertion`].
     Regret(RegretInsertion),
+    /// [`BlinkInsertion`].
+    Blink(BlinkInsertion),
 }
 
 impl RepairOperator<RoutingSolution> for Repair {
@@ -84,6 +86,7 @@ impl RepairOperator<RoutingSolution> for Repair {
         match self {
             Self::Greedy(op) => op.name(),
             Self::Regret(op) => op.name(),
+            Self::Blink(op) => op.name(),
         }
     }
 
@@ -91,6 +94,7 @@ impl RepairOperator<RoutingSolution> for Repair {
         match self {
             Self::Greedy(op) => op.repair(solution, rng),
             Self::Regret(op) => op.repair(solution, rng),
+            Self::Blink(op) => op.repair(solution, rng),
         }
     }
 
@@ -103,6 +107,7 @@ impl RepairOperator<RoutingSolution> for Repair {
         match self {
             Self::Greedy(op) => op.repair_within(solution, rng, deadline),
             Self::Regret(op) => op.repair_within(solution, rng, deadline),
+            Self::Blink(op) => op.repair_within(solution, rng, deadline),
         }
     }
 }

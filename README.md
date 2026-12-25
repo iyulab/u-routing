@@ -18,7 +18,7 @@ TSP, CVRP, and VRPTW variants.
 - **Time windows** — time-window Nearest Neighbor, Solomon (1987) I1 insertion, a time-window split for the GA, and every local-search move, savings merge and ALNS insertion gated on the windows
 - **Local search** — Intra-route 2-opt (Croes 1958), or-opt, 3-opt; inter-route Relocate (Or 1976) and 2-opt* (exchange of route tails, Potvin & Rousseau 1995) — all of them window-aware
 - **Genetic algorithm** — Prins (2004) hybrid GA: giant tour + split DP, a population seeded with the savings, sweep and (with time windows) Solomon I1 solutions, OX crossover, and mutation followed by local search (relocate, 2-opt*, 2-opt, or-opt) written back into the tour
-- **ALNS** — Random/Worst/Shaw/Route/String removal + Greedy/Regret-k insertion (Ropke & Pisinger 2006; string removal: Christiaens & Vanden Berghe 2020), and a local search within and between the routes every iteration changes
+- **ALNS** — Slack induction by string removals: strings of neighbouring customers out, back in by greedy insertion with blinks (Christiaens & Vanden Berghe 2020), and a local search within and between the routes every iteration changes; where a vehicle has a fixed cost, a phase that empties routes comes first. Random/Worst/Shaw/Route removal and Greedy/Regret-k insertion (Ropke & Pisinger 2006) are there to combine in Rust
 
 ## Quick Start
 
@@ -104,7 +104,7 @@ u-routing
 ├── local_search/    2-opt, or-opt, 3-opt, Relocate, 2-opt*
 ├── fleet.rs         Fixed fleet: empty the lightest routes into the rest
 ├── ga/              Giant tour + Split DP (+ time windows) + education + GaProblem bridge
-├── alns/            Random/Worst/Shaw/Route/String removal, Greedy/Regret insertion, local search + AlnsProblem bridge
+├── alns/            Random/Worst/Shaw/Route/String removal, Greedy/Regret/Blink insertion, fewer routes, local search + AlnsProblem bridge
 └── service.rs       The request/response contract the WebAssembly, C and .NET bindings share
 ```
 
@@ -133,27 +133,27 @@ known solution, by Solomon's classes; every answer checked feasible:
 | Class | Best known routes | `savings` routes / gap | `ga` routes / gap | `alns` routes / gap |
 |---|---|---|---|---|
 | C1 (9) | 10.0 | 13.4 / +25.8 % | 10.0 / +0.0 % | 10.0 / +0.0 % |
-| C2 (8) | 3.0 | 5.5 / +31.6 % | 3.0 / +0.0 % | 3.0 / +0.0 % |
-| R1 (12) | 11.9 | 18.2 / +16.8 % ¹ | 13.8 / −1.4 % | 13.5 / −1.7 % |
-| R2 (11) | 2.7 | 10.4 / +10.3 % | 5.5 / −6.9 % | 5.2 / −6.3 % |
-| RC1 (8) | 11.5 | 17.4 / +16.6 % | 13.4 / −0.2 % | 13.3 / −0.8 % |
-| RC2 (8) | 3.2 | 10.6 / +9.6 % | 6.3 / −8.8 % | 6.0 / −8.3 % |
-| all (56) | 7.2 | 12.9 / +18.0 % | 8.9 / −2.9 % | 8.7 / −2.9 % |
+| C2 (8) | 3.0 | 5.5 / +31.6 % | 3.0 / +0.0 % | 3.1 / +0.4 % |
+| R1 (12) | 11.9 | 18.2 / +16.8 % ¹ | 13.8 / −1.4 % | 13.4 / −1.9 % |
+| R2 (11) | 2.7 | 10.4 / +10.3 % | 5.5 / −6.9 % | 5.0 / −6.3 % |
+| RC1 (8) | 11.5 | 17.4 / +16.6 % | 13.4 / −0.2 % | 13.2 / −2.0 % |
+| RC2 (8) | 3.2 | 10.6 / +9.6 % | 6.3 / −8.8 % | 6.0 / −8.6 % |
+| all (56) | 7.2 | 12.9 / +18.0 % | 8.9 / −2.9 % | 8.6 / −3.1 % |
 
 ¹ One `savings` run (r101) leaves a customer unassigned; no `ga` or `alns` run
 does. A negative gap comes with more routes than the best known solution —
 the methods minimise distance, the benchmark ranks routes first. `ga` was at
 least as good as `savings` (unassigned, then routes, then distance) on all 168
 runs; it took 1.7–3.1 s per instance on average by class (seed 1), `alns` 0.6 s
-(0.3–1.0 s by class).
+(0.3–0.6 s by class).
 
 A vehicle `fixed_cost` makes the methods trade distance for routes — pass
 `{"fixed_cost":1000}` as the harness's `settings`. `alns` over all 56 instances
-(seeds 1–3) goes from 8.7 routes at −2.9 % to 7.9 routes at −1.5 % (best known
-7.2): R2 5.2 → 3.5 routes (best known 2.7), RC2 6.0 → 4.1 (3.2), C2 3.0 → 3.0
-(3.0), every answer feasible. Its search removes whole routes and prices a new
-route against every insertion, so the fixed cost decides how many routes it
-keeps. `ga` (seeds 1–3) goes from 8.9 routes at −2.9 % to 7.25 routes at
+(seeds 1–3) goes from 8.6 routes at −3.1 % to 7.7 routes at −0.9 % (best known
+7.2): R2 5.0 → 3.1 routes (best known 2.7), RC2 6.0 → 3.5 (3.2), C2 3.1 → 3.0
+(3.0), every answer feasible. A tenth of its budget first empties one route
+after another into the rest, and the search then prices a new route against
+every insertion. `ga` (seeds 1–3) goes from 8.9 routes at −2.9 % to 7.25 routes at
 +3.0 % (best known 7.23): R1 13.8 → 12.0 (11.9), R2 5.5 → 2.73 (2.73), RC1 13.4 → 11.5
 (11.5), RC2 6.3 → 3.25 (3.25), C1 and C2 at the best known, every answer feasible,
 5.3 s per instance on average. Its local
@@ -184,19 +184,19 @@ in 2.5 s, X-n303-k21 3.7 % in 4.7 s, X-n401-k29 2.0 % in 8.6 s --
 
 **Larger instances.** The same harness takes `CVRPLIB_METHOD`, `CVRPLIB_TIME_MS` (`config.time_limit_ms`)
 and `CVRPLIB_ONLY` (name prefixes). Mean gap to the best known cost (seeds 1–3 for the search methods) and mean
-time, `ga` and `alns` with `config.time_limit_ms: 20000` and, for `alns`, `config.max_iterations: 5000`:
+time, `ga` and `alns` with `config.time_limit_ms: 20000` and, for `alns`, `config.max_iterations: 20000`:
 
 | Instance (customers) | `savings` | `ga` | `alns` |
 |---|---|---|---|
-| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 1.0 % · 3.3 s |
-| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.2 % · 5.5 s |
-| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 1.4 % · 11 s |
-| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 2.8 % · 18 s |
+| X-n303-k21 (302) | 9.1 % · 0.02 s | 2.8 % · 4.5 s | 1.0 % · 3.0 s |
+| X-n502-k39 (501) | 4.5 % · 0.04 s | 1.1 % · 12 s | 0.3 % · 3.4 s |
+| X-n801-k40 (800) | 5.8 % · 0.1 s | 4.4 % · 20 s | 1.2 % · 5.1 s |
+| X-n1001-k43 (1,000) | 7.0 % · 0.2 s | 6.0 % · 20 s | 2.4 % · 9.4 s |
 
-`alns` with a raised `max_iterations` is the better of the two within these budgets, and at these sizes the 5,000
-iterations often end before the 20 s. At 1,000 customers `ga` does not get far from the constructive start (more time does not change
+`alns` with a raised `max_iterations` is the better of the two within these budgets, and at these sizes the 20,000
+iterations end before the 20 s. At 1,000 customers `ga` does not get far from the constructive start (more time does not change
 its answer in 60 s). `alns` keeps improving with time: on the clock alone (240 s, `max_iterations` out of the way) it is
-at 1.8 % on X-n1001-k43. It stops at its iteration limit (500 by default) before a time limit that was given to it, so give both
+at 0.9 % on X-n1001-k43. It stops at its iteration limit (2,000 by default) before a time limit that was given to it, so give both
 when the time is what you have.
 
 `examples/mdvrp.rs` measures the methods on Cordeau's multi-depot instances (`p01`–`p23`,
@@ -215,7 +215,7 @@ instances: every answer feasible, and the mean gap to the best known total dista
 |---|---|---|---|
 | `nn` (22 instances¹) | +26.6 % | +42.9 % | 1 s |
 | `savings` | +5.5 % (`p` 4.1, `pr` 8.7) | +17.3 % | 2 s |
-| `alns` | +3.2 % (`p` 2.1, `pr` 5.7) | +10.3 % (`pr10`) | 15 s |
+| `alns` | +3.7 % (`p` 2.1, `pr` 7.5) | +15.9 % (`pr10`) | 38 s |
 
 ¹ `nn` takes the vehicles of a depot in order and leaves customers out on the other 11
 (each depot has only `count` vehicles). `ga` on four instances (`p01`, `p15`, `p18`, `pr02`)
@@ -603,8 +603,8 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 | Method | Routes over the best known | Distance over the best known | Time per instance |
 |---|---|---|---|
 | `"savings"` | +3.6 | +22.3 % | 4 ms |
-| `"alns"`, 300 iterations | +0.3 | +1.8 % | 0.9 s |
-| `"alns"`, `time_limit_ms: 3000`, `max_iterations: 100000` | +0.2 | +0.3 % | 3 s |
+| `"alns"`, default settings | +0.2 | +0.4 % | 2.0 s |
+| `"alns"`, `time_limit_ms: 3000`, `max_iterations: 100000000` | +0.1 | +0.3 % | 3 s |
 
 **Config constraints:**
 
@@ -614,7 +614,7 @@ units so that fewer routes rank first, every plan accepted by `check_vrp_solutio
 | `max_generations` | GA | >= 1 | 200 |
 | `mutation_rate` | GA | (0, 1] — outside is refused (`parameter_out_of_range`, `exclusive_min: 0`, `max: 1`) | 0.1 |
 | `elite_ratio` | GA | (0, 1) — outside is refused (`parameter_out_of_range`, `exclusive_min: 0`, `exclusive_max: 1`; 1 would make every individual an elite); must leave at least one elite in the population | 0.1 |
-| `max_iterations` | ALNS | >= 1 | 500 |
+| `max_iterations` | ALNS | >= 1 | 2000 |
 | `seed` | Both | a whole number from 0 to 2^64 − 1 (optional) | random |
 | `time_limit_ms` | Both | a whole number of milliseconds, >= 1 (optional): the run returns the best plan found when it is spent; the last local search over that plan may take up to a tenth of it more | no limit |
 | `max_vehicles` | All | >= 1 (optional) | no limit |

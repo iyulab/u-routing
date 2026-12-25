@@ -13,9 +13,9 @@ use std::ops::{Bound, RangeBounds};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::alns::destroy::{RandomRemoval, RouteRemoval, ShawRemoval, StringRemoval, WorstRemoval};
-use crate::alns::repair::{GreedyInsertion, RegretInsertion};
-use crate::alns::{Destroy, Repair, RoutingAlnsProblem};
+use crate::alns::destroy::StringRemoval;
+use crate::alns::repair::BlinkInsertion;
+use crate::alns::{fewer_routes, RoutingAlnsProblem, RoutingSolution};
 use crate::assignment::{assign_types, RouteDemand, VehicleType};
 use crate::balance::{self, Balance, Quantity, RouteFigures};
 use crate::constructive::{
@@ -33,10 +33,11 @@ use crate::local_search::{
     cross_depot_improve, or_opt_improve_within, pair_relocate_improve, two_opt_improve_within,
 };
 use crate::models::{num_depots, Customer, TimeWindow, Vehicle};
-use u_metaheur::alns::{AlnsConfig, AlnsRunner};
+use u_metaheur::alns::{AlnsConfig, AlnsProblem, AlnsRunner};
 use u_metaheur::ga::{GaConfig, GaRunner};
 use u_metaheur::Deadline;
 use u_metaheur::{ConfigError, StopReason};
+use u_numflow::random::create_rng;
 
 // ============================================================================
 // Refusals
@@ -670,7 +671,7 @@ pub(crate) struct InputConfig {
     elite_ratio: Option<f64>,
 
     // --- ALNS parameters ---
-    /// Maximum iterations for ALNS (default: 500).
+    /// Maximum iterations for ALNS (default: 2000).
     #[serde(default, deserialize_with = "optional_whole")]
     #[cfg_attr(feature = "wasm", tsify(optional))]
     #[cfg_attr(feature = "wasm", tsify(type = "number | null"))]
@@ -3363,63 +3364,59 @@ fn solve_alns(
     cfg: &InputConfig,
 ) -> Result<Plan, ServiceError> {
     let (capacity, limits) = (vehicle.capacity(), RouteLimits::of(vehicle));
-    let problem = RoutingAlnsProblem::new(customers.to_vec(), dm.clone(), capacity)
-        .with_limits(limits)
-        .with_route_cost(vehicle.fixed_cost_in_distance());
-
-    // The operator set of Ropke & Pisinger (2006) -- random, worst and related
-    // (Shaw) removal, greedy and regret-2 insertion -- with route and string
-    // removal: the search adapts among them. Every insertion keeps time windows and the route limits.
-    let destroy_ops = vec![
-        Destroy::Random(RandomRemoval),
-        Destroy::Worst(WorstRemoval::new(dm.clone())),
-        Destroy::Shaw(ShawRemoval::new(dm.clone())),
-        Destroy::Route(RouteRemoval),
-        Destroy::Strings(StringRemoval::new(dm.clone())),
-    ];
     let route_cost = vehicle.fixed_cost_in_distance();
-    let repair_ops = vec![
-        Repair::Greedy(
-            GreedyInsertion::new(dm.clone(), customers.to_vec(), capacity)
-                .with_limits(limits)
-                .with_route_cost(route_cost),
-        ),
-        Repair::Regret(
-            RegretInsertion::new(dm.clone(), customers.to_vec(), capacity)
-                .with_limits(limits)
-                .with_route_cost(route_cost)
-                .with_k(2),
-        ),
-    ];
-
     let method = Method::Alns;
-    let max_iterations = match cfg.max_iterations {
+    let mut max_iterations = match cfg.max_iterations {
         Some(n) => runner_count(method, "config.max_iterations", n, |n| {
             AlnsConfig::default().with_max_iterations(n).validate()
         })?,
-        None => 500,
+        None => ALNS_ITERATIONS,
     };
-    // Temperatures are multiples of the typical worsening of a candidate, so the
-    // distance unit of the instance does not matter. They cool geometrically to
-    // a hundredth of the start exactly when the iteration budget ends -- a
-    // schedule that never cools leaves the search a random walk to the last
-    // iteration.
-    let start_temperature = alns_start_temperature(customers, route_cost);
-    let (min_degree, max_degree) = alns_destroy_degrees(customers.len().saturating_sub(1));
+    let seed = seed(method, cfg)?;
+    let limit_ms = time_limit(method, cfg)?;
+    // The budget covers the start and the phase before the search too.
+    let deadline = Deadline::start(limit_ms);
+
+    let problem = RoutingAlnsProblem::new(customers.to_vec(), dm.clone(), capacity)
+        .with_limits(limits)
+        .with_route_cost(route_cost);
+    let mut start = problem.initial_solution(&mut create_rng(0));
+    if route_cost > 0.0 {
+        // Where a route has its price, a tenth of the budget goes to emptying routes first.
+        let rounds = max_iterations / 10;
+        let phase = Deadline::start(limit_ms.map(|ms| ms / 10));
+        let mut rng = create_rng(seed.unwrap_or(0));
+        start = fewer_routes(&problem, start, rounds, &phase, &mut rng);
+        max_iterations -= rounds;
+    }
+    // Temperatures are a share of what the start costs per leg, so the distance unit of the
+    // instance does not matter. They cool geometrically to a hundredth of the start exactly when
+    // the iteration budget ends -- a schedule that never cools leaves the search a random walk to
+    // the last iteration.
+    let warm = alns_start_temperature(&start, route_cost);
+    let problem = problem.with_start(start);
+
+    // Slack induction by string removals (Christiaens & Vanden Berghe 2020): one small removal
+    // and one insertion, many times over, with the problem's local search on every candidate.
+    // Every insertion keeps time windows and the route limits.
+    let destroy_ops = vec![StringRemoval::new(dm.clone())];
+    let repair_ops = vec![
+        BlinkInsertion::new(dm.clone(), customers.to_vec(), capacity)
+            .with_limits(limits)
+            .with_route_cost(route_cost),
+    ];
     let mut alns_config = AlnsConfig::default()
         .with_max_iterations(max_iterations)
-        .with_destroy_degree(min_degree, max_degree)
-        .with_relative_temperature(
-            start_temperature,
+        .with_temperature(
+            warm,
             alns_cooling_rate(max_iterations, ALNS_COOLING),
-            start_temperature * ALNS_COOLING,
-            20,
+            warm * ALNS_COOLING,
         );
-    if let Some(seed) = seed(method, cfg)? {
+    if let Some(seed) = seed {
         alns_config = alns_config.with_seed(seed);
     }
-    if let Some(ms) = time_limit(method, cfg)? {
-        alns_config = alns_config.with_time_limit_ms(ms);
+    if let Some(ms) = deadline.remaining_ms() {
+        alns_config = alns_config.with_time_limit_ms(ms.max(1));
     }
 
     alns_config
@@ -3430,13 +3427,7 @@ fn solve_alns(
         .map_err(|e| settings_refused(Method::Alns, e))?;
 
     // Apply local search to improve ALNS result
-    let routes = polish(
-        result.best.routes(),
-        &limits,
-        dm,
-        customers,
-        time_limit(method, cfg)?,
-    );
+    let routes = polish(result.best.routes(), &limits, dm, customers, limit_ms);
     Ok(Plan {
         vehicles: vec![kind; routes.len()],
         routes,
@@ -3449,40 +3440,24 @@ fn solve_alns(
 // Tests (native — exercise the solver functions directly)
 // ============================================================================
 
-/// The fraction of the customers one ALNS iteration removes, as `(least, most)`: 10 % to 40 % of
-/// them, but never more than 100 customers (Ropke & Pisinger 2006 remove at most
-/// `min(100, 0.4·n)` requests). Removing a tenth of a thousand customers and rebuilding them
-/// greedily gives back a worse solution than the one it started from, so a larger instance never
-/// accepts an iteration; the cap keeps the neighbourhood the size it has on a hundred customers.
-fn alns_destroy_degrees(customers: usize) -> (f64, f64) {
-    let n = customers.max(1) as f64;
-    let most = 0.4_f64.min(100.0 / n);
-    let least = 0.1_f64.min(most / 2.0);
-    (least, most)
-}
+/// The ALNS iterations of a request that names no number.
+const ALNS_ITERATIONS: usize = 2000;
 
 /// The share of its start the ALNS temperature ends at.
 const ALNS_COOLING: f64 = 0.01;
 
-/// Where the ALNS temperature starts, as a multiple of the typical worsening of a candidate.
-///
-/// The search starts from the savings solution, and a candidate rebuilds up to a hundred customers,
-/// so its typical worsening is no small step. On distance alone the savings solution is within some
-/// percent of the best and has about as many routes as it needs: accepting that worsening one time
-/// in three (1) walks far above the start and comes back, if at all, as the budget ends, and a tenth
-/// of it is better. With time windows or pickup-delivery pairs the start has far more routes than
-/// needed, and with a fixed cost every route counts: emptying one takes solutions that are worse on
-/// the way, which only the warm start accepts.
-fn alns_start_temperature(customers: &[Customer], route_cost: f64) -> f64 {
-    let routes_to_empty = route_cost > 0.0
-        || customers.iter().any(|c| {
-            c.time_window().is_some() || c.delivery_index().is_some() || c.pickup_index().is_some()
-        });
-    if routes_to_empty {
-        1.0
-    } else {
-        0.1
+/// Where the ALNS temperature starts: three quarters of what `start` costs per leg driven, the price
+/// of its routes included. One iteration moves some ten customers, so a leg is the size of the
+/// step it takes.
+fn alns_start_temperature(start: &RoutingSolution, route_cost: f64) -> f64 {
+    let (mut legs, mut routes) = (0, 0);
+    for route in start.routes().iter().filter(|r| !r.is_empty()) {
+        legs += route.len() + 1;
+        routes += 1;
     }
+    let cost = start.total_distance() + route_cost * routes as f64;
+    // Every customer at the depot costs nothing: any temperature above zero does.
+    (0.75 * cost / legs.max(1) as f64).max(f64::MIN_POSITIVE / ALNS_COOLING)
 }
 
 /// The geometric cooling rate that takes a temperature to `floor` times its
@@ -3493,22 +3468,40 @@ fn alns_cooling_rate(iterations: usize, floor: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    /// The warm start is for problems with routes to empty -- a time window, a pair or a fixed
-    /// cost -- and the cool one for distance alone.
+    /// The start is a share of what a leg costs, so it follows the unit of the distances and the
+    /// price of a route, and is above zero even where every customer stands at the depot.
     #[test]
-    fn alns_starts_warm_only_where_routes_must_be_emptied() {
-        let (plain, _) = test_customers(4);
-        assert_eq!(alns_start_temperature(&plain, 0.0), 0.1);
-        assert_eq!(alns_start_temperature(&plain, 5.0), 1.0);
-        let mut windowed = plain.clone();
-        windowed[2] = windowed[2]
-            .clone()
-            .with_time_window(crate::models::TimeWindow::new(0.0, 50.0).expect("a window"));
-        assert_eq!(alns_start_temperature(&windowed, 0.0), 1.0);
-        let mut paired = plain;
-        paired[1] = paired[1].clone().pickup_of(2);
-        paired[2] = paired[2].clone().delivery_of(1);
-        assert_eq!(alns_start_temperature(&paired, 0.0), 1.0);
+    fn alns_starts_at_a_share_of_the_cost_per_leg() {
+        let (customers, dm) = test_customers(4);
+        let plan = |routes: Vec<Vec<usize>>| RoutingSolution::new(routes, vec![], &customers, &dm);
+        let two = plan(vec![vec![1, 2], vec![], vec![3, 4]]);
+        let warm = alns_start_temperature(&two, 0.0);
+        assert!((warm - 0.75 * two.total_distance() / 6.0).abs() < 1e-12);
+        assert!((alns_start_temperature(&two, 60.0) - warm - 0.75 * 120.0 / 6.0).abs() < 1e-12);
+        let nowhere = alns_start_temperature(&plan(vec![]), 0.0);
+        assert!(nowhere > 0.0 && nowhere * ALNS_COOLING > 0.0);
+    }
+
+    /// With a price per route the plan has no more routes than the demand needs, where the
+    /// savings start has more.
+    #[test]
+    fn alns_empties_routes_that_have_a_price() {
+        let customers: Vec<Customer> = std::iter::once(Customer::depot(0.0, 0.0))
+            .chain((1..=20).map(|i| {
+                let demand = [7, 6, 4, 3][i % 4];
+                Customer::new(i, (i * 37 % 23) as f64, (i * 11 % 19) as f64, demand, 0.0)
+            }))
+            .collect();
+        let dm = DistanceMatrix::from_customers(&customers);
+        let vehicle = Vehicle::new(0, 10).with_fixed_cost(1000.0);
+        for seed in 0..5 {
+            let cfg = InputConfig {
+                seed: Some(seed),
+                ..InputConfig::default()
+            };
+            let plan = solve_alns(&customers, &dm, &vehicle, 0, &cfg).expect("a plan");
+            assert_eq!(plan.routes.len(), 10, "seed {seed}");
+        }
     }
 
     /// The cooling reaches the floor exactly when the budget ends, and is a
@@ -8050,18 +8043,6 @@ mod multi_depot_tests {
         let from_second = out.route_vehicles.iter().filter(|&&k| k == 1).count();
         assert_eq!(from_second, 1, "{out:?}");
         assert!(out.unassigned.iter().all(|&id| id >= 11), "{out:?}");
-    }
-
-    /// An iteration removes a tenth to two fifths of a small instance, as it always has, and at
-    /// most a hundred customers of a large one.
-    #[test]
-    fn an_alns_iteration_removes_at_most_a_hundred_customers() {
-        assert_eq!(alns_destroy_degrees(10), (0.1, 0.4));
-        assert_eq!(alns_destroy_degrees(100), (0.1, 0.4));
-        let (least, most) = alns_destroy_degrees(1000);
-        assert!((most * 1000.0 - 100.0).abs() < 1e-9 && (least * 1000.0 - 50.0).abs() < 1e-9);
-        let (least, most) = alns_destroy_degrees(0);
-        assert!(0.0 < least && least <= most);
     }
 }
 

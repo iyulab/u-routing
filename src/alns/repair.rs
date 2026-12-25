@@ -4,6 +4,7 @@
 //!
 //! - [`GreedyInsertion`] — Inserts each customer at the cheapest position
 //! - [`RegretInsertion`] — Inserts the customer with highest regret value first
+//! - [`BlinkInsertion`] — Inserts in a drawn order, now and then not seeing a position
 //!
 //! # Pickup-delivery pairs
 //!
@@ -17,7 +18,7 @@
 //! Heuristic for the Pickup and Delivery Problem with Time Windows",
 //! *Transportation Science* 40(4), 455-472.
 
-use rand::Rng;
+use rand::{Rng, RngExt};
 use u_metaheur::alns::RepairOperator;
 use u_metaheur::Deadline;
 
@@ -47,8 +48,15 @@ impl Context<'_> {
         route.iter().map(|&c| self.customers[c].demand()).sum()
     }
 
-    /// The cheapest position of `unit` in `route`, whose customers ask for `load` together.
-    fn in_route(&self, route: &[usize], load: i32, unit: Unit) -> Option<Slot> {
+    /// The cheapest position of `unit` in `route`, whose customers ask for `load` together, among
+    /// those for which `skip` answers `false`.
+    fn in_route(
+        &self,
+        route: &[usize],
+        load: i32,
+        unit: Unit,
+        skip: impl FnMut() -> bool,
+    ) -> Option<Slot> {
         match unit {
             Unit::One(customer_id) => {
                 if load + self.customers[customer_id].demand() > self.capacity {
@@ -62,6 +70,7 @@ impl Context<'_> {
                     self.distances,
                     self.customers,
                     f64::INFINITY,
+                    skip,
                 )
                 .map(|(pos, cost)| Slot {
                     pos,
@@ -80,6 +89,7 @@ impl Context<'_> {
                 self.distances,
                 self.customers,
                 f64::INFINITY,
+                skip,
             )
             .map(|(pos, delivery_pos, cost)| Slot {
                 pos,
@@ -193,6 +203,16 @@ impl Choice {
         }
     }
 
+    /// A route of its own, at `cost`.
+    fn new_route(cost: f64) -> Self {
+        Self {
+            route: NEW_ROUTE,
+            pos: 0,
+            delivery_pos: 0,
+            cost,
+        }
+    }
+
     /// Whether this one ranks ahead of `other`: cheaper, or as cheap on an earlier route.
     fn before(&self, other: &Self) -> bool {
         self.cost < other.cost || (self.cost == other.cost && self.route < other.route)
@@ -218,13 +238,7 @@ fn leading_choices(row: &[Option<Slot>], fresh: Option<f64>, k: usize) -> Vec<Ch
         }
     }
     if let Some(cost) = fresh {
-        let choice = Choice {
-            route: NEW_ROUTE,
-            pos: 0,
-            delivery_pos: 0,
-            cost,
-        };
-        rank(&mut leading, choice, k);
+        rank(&mut leading, Choice::new_route(cost), k);
     }
     leading
 }
@@ -250,7 +264,7 @@ impl Pending {
             let row: Vec<_> = routes
                 .iter()
                 .zip(&loads)
-                .map(|(r, &load)| cx.in_route(r, load, unit))
+                .map(|(r, &load)| cx.in_route(r, load, unit, || false))
                 .collect();
             let alone = cx.new_route_cost(unit);
             leading.push(leading_choices(&row, alone, k));
@@ -292,7 +306,7 @@ impl Pending {
             if deadline.passed() {
                 return false;
             }
-            let entry = cx.in_route(route, load, self.units[u]);
+            let entry = cx.in_route(route, load, self.units[u], || false);
             if r < self.table[u].len() {
                 self.table[u][r] = entry;
             } else {
@@ -615,6 +629,167 @@ impl RepairOperator<RoutingSolution> for RegretInsertion {
     }
 }
 
+/// Insertion with blinks: places the customers one after another, each at its
+/// cheapest position, now and then not seeing one (Christiaens & Vanden Berghe
+/// 2020).
+///
+/// The order is drawn for each repair -- at random, by demand (largest first),
+/// from the farthest from the depot or from the nearest -- and every position
+/// is passed over with probability 0.01. The other two repairs always build
+/// the same plan from the same gaps; this one usually takes the best position
+/// too, but not always the same. A pickup-delivery pair is placed whole and
+/// ordered by its pickup, and a blink passes over a position of the pickup. A
+/// route opens only for a customer that fits in none.
+///
+/// # Complexity
+///
+/// O(u·n) positions for `u` customers over `n`: a customer is priced once, when
+/// its turn comes.
+///
+/// # Reference
+///
+/// Christiaens, J. & Vanden Berghe, G. (2020). "Slack Induction by String
+/// Removals for Vehicle Routing Problems", *Transportation Science* 54(2),
+/// 417-433.
+pub struct BlinkInsertion {
+    limits: RouteLimits,
+    kind: InstanceKind,
+    distances: DistanceMatrix,
+    customers: Vec<Customer>,
+    capacity: i32,
+    route_cost: f64,
+    max_routes: usize,
+}
+
+impl BlinkInsertion {
+    /// How often a position is not seen.
+    const BLINK: f64 = 0.01;
+
+    /// Creates a new insertion operator with blinks.
+    pub fn new(distances: DistanceMatrix, customers: Vec<Customer>, capacity: i32) -> Self {
+        let kind = InstanceKind::of(&customers, &RouteLimits::NONE);
+        Self {
+            distances,
+            customers,
+            capacity,
+            limits: RouteLimits::NONE,
+            kind,
+            route_cost: 0.0,
+            max_routes: usize::MAX,
+        }
+    }
+
+    /// Inserts only where the route keeps the vehicle's distance and duration
+    /// limits (none by default).
+    pub fn with_limits(mut self, limits: RouteLimits) -> Self {
+        self.kind = InstanceKind::of(&self.customers, &limits);
+        self.limits = limits;
+        self
+    }
+
+    /// The cost of opening a route, as [`GreedyInsertion::with_route_cost`]. It is counted, but a route
+    /// opens only for a customer that fits in none, whatever this is.
+    pub fn with_route_cost(mut self, route_cost: f64) -> Self {
+        self.route_cost = route_cost;
+        self
+    }
+
+    /// Opens a route only while the plan has fewer than this many: then a customer that fits in
+    /// none stays unassigned. No limit by default.
+    pub fn with_max_routes(mut self, max_routes: usize) -> Self {
+        self.max_routes = max_routes;
+        self
+    }
+
+    /// Puts `units` in the order they are placed in: at random 4 times in 11, by demand 4, from
+    /// the farthest 2, from the nearest 1.
+    fn order<R: Rng>(&self, units: &mut [Unit], rng: &mut R) {
+        let first = |unit: &Unit| match *unit {
+            Unit::One(c) | Unit::Pair { pickup: c, .. } => c,
+        };
+        let demand = |unit: &Unit| self.customers[first(unit)].demand();
+        let reach = |unit: &Unit| self.distances.get(0, first(unit));
+        match rng.random_range(0..11u64) {
+            0..4 => {
+                for last in (1..units.len()).rev() {
+                    units.swap(last, rng.random_range(0..=last as u64) as usize);
+                }
+            }
+            4..8 => units.sort_by_key(|unit| std::cmp::Reverse(demand(unit))),
+            8..10 => units.sort_by(|a, b| reach(b).total_cmp(&reach(a))),
+            _ => units.sort_by(|a, b| reach(a).total_cmp(&reach(b))),
+        }
+    }
+}
+
+impl RepairOperator<RoutingSolution> for BlinkInsertion {
+    fn name(&self) -> &str {
+        "blink_insertion"
+    }
+
+    fn repair<R: Rng>(&self, solution: &RoutingSolution, rng: &mut R) -> RoutingSolution {
+        self.repair_within(solution, rng, &Deadline::start(None))
+            .expect("a repair with no deadline completes")
+    }
+
+    /// Stops as soon as `deadline` passes, as [`GreedyInsertion::repair_within`].
+    fn repair_within<R: Rng>(
+        &self,
+        solution: &RoutingSolution,
+        rng: &mut R,
+        deadline: &Deadline,
+    ) -> Option<RoutingSolution> {
+        let cx = Context {
+            distances: &self.distances,
+            customers: &self.customers,
+            capacity: self.capacity,
+            limits: &self.limits,
+            kind: self.kind,
+            route_cost: self.route_cost,
+        };
+        let mut sol = solution.clone();
+        let mut units = take_units(&mut sol, &self.customers);
+        self.order(&mut units, rng);
+        sol.remove_empty_routes();
+        let mut loads: Vec<i32> = sol.routes().iter().map(|r| cx.load(r)).collect();
+
+        for unit in units {
+            if deadline.passed() {
+                return None;
+            }
+            let mut best: Option<Choice> = None;
+            for (r, route) in sol.routes().iter().enumerate() {
+                let slot = cx.in_route(route, loads[r], unit, || {
+                    rng.random_range(0.0..1.0) < Self::BLINK
+                });
+                if let Some(choice) = slot.map(|slot| Choice::at(r, slot)) {
+                    if best.is_none_or(|b| choice.before(&b)) {
+                        best = Some(choice);
+                    }
+                }
+            }
+            if best.is_none() && loads.len() < self.max_routes {
+                best = cx.new_route_cost(unit).map(Choice::new_route);
+            }
+            match best {
+                Some(choice) => {
+                    let r = place(&mut sol, choice, unit);
+                    let load: i32 = unit.customers().map(|c| self.customers[c].demand()).sum();
+                    if r < loads.len() {
+                        loads[r] += load;
+                    } else {
+                        loads.push(load);
+                    }
+                }
+                None => sol.unassigned_mut().extend(unit.customers()),
+            }
+        }
+
+        sol.recalculate(&self.distances, &self.customers);
+        Some(sol)
+    }
+}
+
 /// The cheapest insertion of `customer_id` across `routes` of one capacity (what a repair tracks
 /// per route, as one answer).
 #[cfg(test)]
@@ -696,7 +871,7 @@ mod tests {
                         .iter()
                         .enumerate()
                         .filter_map(|(r, route)| {
-                            let slot = cx.in_route(route, cx.load(route), unit)?;
+                            let slot = cx.in_route(route, cx.load(route), unit, || false)?;
                             Some((slot.cost, r, slot.pos))
                         })
                         .collect();
@@ -799,12 +974,15 @@ mod tests {
         let spent = Deadline::start(Some(0));
         let greedy = GreedyInsertion::new(dm.clone(), cust.clone(), 100);
         let regret = RegretInsertion::new(dm.clone(), cust.clone(), 100);
+        let blink = BlinkInsertion::new(dm.clone(), cust.clone(), 100);
+        assert!(blink.repair_within(&sol, &mut rng, &spent).is_none());
         assert!(greedy.repair_within(&sol, &mut rng, &spent).is_none());
         assert!(regret.repair_within(&sol, &mut rng, &spent).is_none());
         let open = Deadline::start(None);
         for repaired in [
             greedy.repair_within(&sol, &mut rng, &open),
             regret.repair_within(&sol, &mut rng, &open),
+            blink.repair_within(&sol, &mut rng, &open),
         ] {
             assert!(repaired.expect("no deadline").unassigned().is_empty());
         }
@@ -836,7 +1014,7 @@ mod tests {
             for (u, &unit) in units.iter().enumerate() {
                 let mut costs: Vec<Choice> = Vec::new();
                 for (ri, route) in sol.routes().iter().enumerate() {
-                    if let Some(slot) = cx.in_route(route, cx.load(route), unit) {
+                    if let Some(slot) = cx.in_route(route, cx.load(route), unit, || false) {
                         costs.push(Choice::at(ri, slot));
                     }
                 }
@@ -1218,5 +1396,92 @@ mod tests {
         // One route along the line, in either direction: 0 -> 4 -> 0.
         assert_eq!(repaired.num_routes(), 1);
         assert!((repaired.total_distance() - 8.0).abs() < 1e-10);
+    }
+
+    /// Whatever the order drawn and the positions missed, a repair with blinks keeps every window,
+    /// limit, load and pair, and leaves out exactly the units no route of their own can serve.
+    #[test]
+    fn a_repair_with_blinks_places_every_unit_that_can_be_served() {
+        let mut rng = u_numflow::random::create_rng(3);
+        let (mut left_out, mut several_routes) = (false, false);
+        for seed in 0..120u32 {
+            let windows = seed % 3 != 0;
+            let (customers, dm) = if seed % 2 == 0 {
+                random_instance(seed, windows)
+            } else {
+                random_pairs(seed, windows)
+            };
+            let capacity = 8 + (seed % 5) as i32 * 4;
+            let limits = RouteLimits {
+                max_distance: (seed % 4 == 0).then_some(260.0),
+                ..RouteLimits::NONE
+            };
+            let all: Vec<usize> = (1..customers.len()).collect();
+            let start = RoutingSolution::new(vec![], all.clone(), &customers, &dm);
+            let repaired = BlinkInsertion::new(dm.clone(), customers.clone(), capacity)
+                .with_limits(limits)
+                .repair(&start, &mut rng);
+
+            assert_pairs_kept(&repaired, &customers, &dm, capacity);
+            for route in repaired.routes() {
+                assert!(route_feasible(route, 0, &dm, &customers, &limits));
+            }
+            let mut seen: Vec<usize> = repaired.routes().concat();
+            seen.extend(repaired.unassigned());
+            seen.sort_unstable();
+            assert_eq!(seen, all, "seed {seed}: every customer once");
+            for unit in units_of(&all, &customers) {
+                let alone: Vec<usize> = unit.customers().collect();
+                let served = route_feasible(&alone, 0, &dm, &customers, &limits)
+                    && route_peak_load(&alone, &customers) <= capacity;
+                let out = repaired.unassigned().contains(&alone[0]);
+                assert_eq!(out, !served, "seed {seed}: {alone:?}");
+                left_out |= out;
+            }
+            several_routes |= repaired.num_routes() > 2;
+        }
+        assert!(left_out && several_routes, "{left_out} {several_routes}");
+    }
+
+    /// Routes open up to the limit and no further; who fits in none of them stays out.
+    #[test]
+    fn a_repair_with_blinks_opens_no_more_routes_than_allowed() {
+        let (customers, dm) = random_instance(5, false);
+        let all: Vec<usize> = (1..customers.len()).collect();
+        let start = RoutingSolution::new(vec![], all.clone(), &customers, &dm);
+        let mut rng = u_numflow::random::create_rng(2);
+        let capacity = all
+            .iter()
+            .map(|&c| customers[c].demand())
+            .max()
+            .expect("customers");
+        for most in 0..4 {
+            let plan = BlinkInsertion::new(dm.clone(), customers.clone(), capacity)
+                .with_max_routes(most)
+                .repair(&start, &mut rng);
+            assert_eq!(plan.num_routes(), most);
+            assert!(!plan.unassigned().is_empty());
+            let served = plan.routes().concat().len();
+            assert_eq!(served + plan.unassigned().len(), all.len());
+        }
+    }
+
+    /// The same gaps are not always filled the same way, and a price per route is counted.
+    #[test]
+    fn blinks_vary_the_plan_and_a_route_has_its_price() {
+        let (customers, dm) = random_instance(5, false);
+        let n = customers.len() - 1;
+        let start = RoutingSolution::new(vec![], (1..=n).collect(), &customers, &dm);
+        let op = BlinkInsertion::new(dm.clone(), customers.clone(), 1000);
+        let mut rng = u_numflow::random::create_rng(11);
+        let plans: std::collections::HashSet<Vec<Vec<usize>>> = (0..30)
+            .map(|_| op.repair(&start, &mut rng).routes().to_vec())
+            .collect();
+        assert!(plans.len() > 4, "{} plans", plans.len());
+
+        let priced = BlinkInsertion::new(dm.clone(), customers.clone(), 1000).with_route_cost(1e6);
+        for _ in 0..30 {
+            assert_eq!(priced.repair(&start, &mut rng).num_routes(), 1);
+        }
     }
 }
