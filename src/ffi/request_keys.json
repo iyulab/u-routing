@@ -20,6 +20,7 @@
                 "mutation_rate": {},
                 "population_size": {},
                 "seed": {},
+                "stagnation_limit": {},
                 "time_limit_ms": {}
               }
             },
@@ -100,6 +101,7 @@
             "mutation_rate": {},
             "population_size": {},
             "seed": {},
+            "stagnation_limit": {},
             "time_limit_ms": {}
           }
         },

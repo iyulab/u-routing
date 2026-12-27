@@ -146,6 +146,15 @@
             "null"
           ]
         },
+        "stagnation_limit": {
+          "default": null,
+          "description": "Generations GA may go without a better plan before it stops; 0 never\nstops for a stall (default: 50).",
+          "format": "int128",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "time_limit_ms": {
           "default": null,
           "description": "Wall-clock budget in milliseconds for GA and ALNS: a whole number, at\nleast 1. A run that spends it returns the best plan found by then,\n`stop_reason: \"time_limit\"`. Unset, a run ends on its own budget.",
@@ -411,6 +420,7 @@
             "enum": [
               "population_size",
               "max_generations",
+              "stagnation_limit",
               "mutation_rate",
               "elite_ratio",
               "max_iterations",

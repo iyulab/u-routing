@@ -21,6 +21,9 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   a customer of a route the iteration changed moves next to one of its ten nearest customers in another route, changes
   places with the customer there, or the two routes change tails (2-opt\*); then each route is reordered (2-opt, or-opt).
   Every move keeps the capacity, windows, limits and pairs. With soft windows only the order within routes is searched.
+- `config.stagnation_limit` (.NET `VrpConfig.StagnationLimit`), read by `"ga"`: how many generations may pass without a
+  better plan before the search stops (`stop_reason: "no_improvement"`). `0` never stops for a stall, so the search runs
+  on to `max_generations` or `time_limit_ms`. Left out, it is 50, as before.
 
 ### Changed
 
@@ -47,6 +50,10 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.
 - Requires u-metaheur 0.22.
+
+### Fixed
+
+- The TypeScript type of `available_methods().reads` names `"balance"`, which the list has carried since it was added.
 
 ## [0.29.0] - 2026-12-22
 

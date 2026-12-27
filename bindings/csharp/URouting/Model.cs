@@ -24,6 +24,8 @@ public enum RoutingSetting
     [JsonStringEnumMemberName("population_size")] PopulationSize,
     /// <summary><see cref="VrpConfig.MaxGenerations"/>.</summary>
     [JsonStringEnumMemberName("max_generations")] MaxGenerations,
+    /// <summary><see cref="VrpConfig.StagnationLimit"/>.</summary>
+    [JsonStringEnumMemberName("stagnation_limit")] StagnationLimit,
     /// <summary><see cref="VrpConfig.MutationRate"/>.</summary>
     [JsonStringEnumMemberName("mutation_rate")] MutationRate,
     /// <summary><see cref="VrpConfig.EliteRatio"/>.</summary>
@@ -161,6 +163,8 @@ public sealed record VrpConfig
     public int? PopulationSize { get; init; }
     /// <summary>GA generations (default 200).</summary>
     public int? MaxGenerations { get; init; }
+    /// <summary>GA generations without a better plan before it stops; 0 never stops for a stall (default 50).</summary>
+    public int? StagnationLimit { get; init; }
     /// <summary>GA mutation rate in (0, 1] (default 0.1).</summary>
     public double? MutationRate { get; init; }
     /// <summary>GA elite ratio in (0, 1) (default 0.1).</summary>

@@ -88,7 +88,7 @@ const sixty = []
 for (let i = 1; i <= 60; i++) {
   sixty.push({ id: i, x: Math.cos(i) * 10 * (1 + i % 3), y: Math.sin(i) * 10, demand: 1 })
 }
-for (const [method, budget] of [['ga', { max_generations: 1000000 }], ['alns', { max_iterations: 100000000 }]]) {
+for (const [method, budget] of [['ga', { max_generations: 1000000, stagnation_limit: 0 }], ['alns', { max_iterations: 100000000 }]]) {
   const started = Date.now()
   const out = m.solve_vrp({ depots: [depot], customers: sixty, vehicles: [{ capacity: 20 }], method,
                             config: Object.assign({ seed: 1, time_limit_ms: 1 }, budget) })

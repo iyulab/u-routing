@@ -211,6 +211,7 @@ public sealed class RoutingClient : IDisposable
             var config = new JsonObject();
             Put(config, "population_size", c2.PopulationSize);
             Put(config, "max_generations", c2.MaxGenerations);
+            Put(config, "stagnation_limit", c2.StagnationLimit);
             Put(config, "mutation_rate", c2.MutationRate, "config.mutation_rate");
             Put(config, "elite_ratio", c2.EliteRatio, "config.elite_ratio");
             Put(config, "max_iterations", c2.MaxIterations);

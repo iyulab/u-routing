@@ -306,7 +306,7 @@ fn solve_vrp() -> Value {
         // an unknown one, which lists them all.
         "method": "ga",
         "config": {
-            "population_size": 4, "max_generations": 2, "mutation_rate": 0.1, "elite_ratio": 0.25,
+            "population_size": 4, "max_generations": 2, "stagnation_limit": 1, "mutation_rate": 0.1, "elite_ratio": 0.25,
             "seed": 1, "max_vehicles": 2
         }
     })

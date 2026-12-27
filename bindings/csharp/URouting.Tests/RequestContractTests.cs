@@ -49,6 +49,7 @@ public class RequestContractTests
             {
                 PopulationSize = 10,
                 MaxGenerations = 5,
+                StagnationLimit = 3,
                 MutationRate = 0.1,
                 EliteRatio = 0.2,
                 Seed = 7,
