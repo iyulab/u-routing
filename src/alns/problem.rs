@@ -5,12 +5,14 @@
 
 use rand::Rng;
 use u_metaheur::alns::AlnsProblem;
+use u_metaheur::Deadline;
 
 use crate::constructive::clarke_wright_savings;
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{lateness_bound, RouteLimits};
 use crate::models::{Customer, Vehicle};
 
+use super::improve::{nearest, Improver};
 use super::solution_repr::RoutingSolution;
 
 /// ALNS problem for capacitated vehicle routing.
@@ -52,12 +54,16 @@ pub struct RoutingAlnsProblem {
     route_cost: f64,
     /// The most the lateness of a complete solution can cost (0 with no soft window).
     lateness_bound: f64,
+    /// Every customer's nearest others.
+    near: Vec<Vec<usize>>,
+    start: Option<RoutingSolution>,
 }
 
 impl RoutingAlnsProblem {
     /// Creates a new routing ALNS problem.
     pub fn new(customers: Vec<Customer>, distances: DistanceMatrix, capacity: i32) -> Self {
         let lateness_bound = lateness_bound(&customers, &distances);
+        let near = nearest(&distances, customers.len());
         Self {
             customers,
             distances,
@@ -65,6 +71,8 @@ impl RoutingAlnsProblem {
             limits: RouteLimits::NONE,
             route_cost: 0.0,
             lateness_bound,
+            near,
+            start: None,
         }
     }
 
@@ -83,12 +91,48 @@ impl RoutingAlnsProblem {
         self.limits = limits;
         self
     }
+
+    /// Starts the search from this plan instead of the savings solution.
+    pub fn with_start(mut self, start: RoutingSolution) -> Self {
+        self.start = Some(start);
+        self
+    }
+
+    pub(super) fn customers(&self) -> &[Customer] {
+        &self.customers
+    }
+
+    pub(super) fn distances(&self) -> &DistanceMatrix {
+        &self.distances
+    }
+
+    pub(super) fn capacity(&self) -> i32 {
+        self.capacity
+    }
+
+    pub(super) fn limits(&self) -> RouteLimits {
+        self.limits
+    }
+
+    /// No plan that serves every customer has fewer routes: the demand over the capacity. Pairs
+    /// unload on the way, so theirs says nothing.
+    pub(super) fn least_routes(&self) -> usize {
+        if self.customers.iter().any(|c| c.delivery_index().is_some()) {
+            return 1;
+        }
+        let demand: i64 = self.customers.iter().map(|c| i64::from(c.demand())).sum();
+        let capacity = i64::from(self.capacity.max(1));
+        usize::try_from((demand + capacity - 1) / capacity).map_or(1, |n| n.max(1))
+    }
 }
 
 impl AlnsProblem for RoutingAlnsProblem {
     type Solution = RoutingSolution;
 
     fn initial_solution<R: Rng>(&self, _rng: &mut R) -> RoutingSolution {
+        if let Some(start) = &self.start {
+            return start.clone();
+        }
         // Clarke-Wright savings: a good solution in a fraction of a second at any size, where a
         // nearest-neighbour tour is some 10 % worse on a map of a thousand customers and a search
         // too short to finish an iteration would hand it back as the answer. The routes keep
@@ -113,6 +157,33 @@ impl AlnsProblem for RoutingAlnsProblem {
         let unassigned: Vec<usize> = seed.unassigned().to_vec();
 
         RoutingSolution::new(routes, unassigned, &self.customers, &self.distances)
+    }
+
+    /// Local search on the routes the iteration changed: customers move, change places and routes
+    /// change tails between them and the routes of near customers, and then each is reordered.
+    fn improve(
+        &self,
+        mut candidate: RoutingSolution,
+        previous: &RoutingSolution,
+        deadline: &Deadline,
+    ) -> RoutingSolution {
+        // The order of a route with pairs decides its peak load, so the capacity is one of the
+        // limits here whether or not the caller put it there.
+        let limits = RouteLimits {
+            capacity: Some(self.capacity),
+            ..self.limits
+        };
+        let improver = Improver {
+            customers: &self.customers,
+            distances: &self.distances,
+            capacity: self.capacity,
+            limits: &limits,
+            route_cost: self.route_cost,
+        };
+        let routes = std::mem::take(candidate.routes_mut());
+        *candidate.routes_mut() = improver.improve(routes, previous.routes(), &self.near, deadline);
+        candidate.recalculate(&self.distances, &self.customers);
+        candidate
     }
 
     fn cost(&self, solution: &RoutingSolution) -> f64 {
@@ -201,7 +272,7 @@ mod tests {
         let (cust, dm) = setup();
         let capacity = 30;
         let problem = RoutingAlnsProblem::new(cust.clone(), dm.clone(), capacity);
-        let destroy_ops = vec![ShawRemoval::new(dm.clone(), cust.clone())];
+        let destroy_ops = vec![ShawRemoval::new(dm.clone())];
         let repair_ops = vec![RegretInsertion::new(dm, cust, capacity)];
         let config = AlnsConfig::default().with_max_iterations(200).with_seed(42);
 
@@ -262,7 +333,7 @@ mod tests {
         let destroy_ops = vec![
             Destroy::Random(RandomRemoval),
             Destroy::Worst(WorstRemoval::new(dm.clone())),
-            Destroy::Shaw(ShawRemoval::new(dm.clone(), customers.clone())),
+            Destroy::Shaw(ShawRemoval::new(dm.clone())),
             Destroy::Route(crate::alns::destroy::RouteRemoval),
         ];
         let repair_ops = vec![

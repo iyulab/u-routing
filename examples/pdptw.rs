@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use u_metaheur::alns::{AlnsConfig, AlnsRunner};
-use u_routing::alns::destroy::{RandomRemoval, RouteRemoval, ShawRemoval, WorstRemoval};
+use u_routing::alns::destroy::{
+    RandomRemoval, RouteRemoval, ShawRemoval, StringRemoval, WorstRemoval,
+};
 use u_routing::alns::repair::{GreedyInsertion, RegretInsertion};
 use u_routing::alns::{Destroy, Repair, RoutingAlnsProblem};
 use u_routing::constructive::{clarke_wright_savings, nearest_neighbor_tw};
@@ -206,7 +208,8 @@ fn alns(i: &Instance, dm: &DistanceMatrix) -> Solution {
     let destroy = vec![
         Destroy::Random(RandomRemoval),
         Destroy::Worst(WorstRemoval::new(dm.clone())),
-        Destroy::Shaw(ShawRemoval::new(dm.clone(), i.customers.clone())),
+        Destroy::Shaw(ShawRemoval::new(dm.clone())),
+        Destroy::Strings(StringRemoval::new(dm.clone())),
         Destroy::Route(RouteRemoval),
     ];
     let repair = vec![

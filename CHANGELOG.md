@@ -8,8 +8,41 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `alns::destroy::StringRemoval` (and `Destroy::Strings`): adjacent string removal (Christiaens & Vanden Berghe 2020) --
+  strings of consecutive customers out of routes near each other, about ten customers an iteration whatever the size of
+  the instance.
+- `alns::repair::BlinkInsertion` (and `Repair::Blink`): greedy insertion that now and then passes over the best place
+  (same paper), with an optional limit on the number of routes.
+- `alns::fewer_routes`: looks for a plan with fewer routes than a given one by taking out a route whole and fitting its
+  customers into the rest; `RoutingAlnsProblem::with_start` starts the search from a plan of the caller's.
+- `RoutingAlnsProblem` improves every candidate by a local search before it is accepted or not (`AlnsProblem::improve`):
+  a customer of a route the iteration changed moves next to one of its ten nearest customers in another route, changes
+  places with the customer there, or the two routes change tails (2-opt\*); then each route is reordered (2-opt, or-opt).
+  Every move keeps the capacity, windows, limits and pairs. With soft windows only the order within routes is searched.
+
 ### Changed
 
+- **Breaking (Rust API)**: `ShawRemoval::new` takes the distances alone, `Destroy` has the variant `Strings` and
+  `Repair` the variant `Blink`.
+- `ShawRemoval` removes customers near each other. It added the inverse of a distance to the similarity of two demands,
+  so on coordinates in the tens or more it took customers of equal demand wherever they were, and which ones depended on
+  the unit of the distances; the same first customer also always took the same others with it. Relatedness is now the
+  distance, and the choice is drawn by rank, mostly among the nearest (Ropke & Pisinger 2006).
+- `"alns"` is another search: string removal and insertion with blinks alone, with the local search on every candidate,
+  started from a temperature that is a share of the plan's cost per leg. Where a vehicle has a fixed cost, a tenth of the
+  budget first empties routes. **Every seeded run gives another plan than before.** Against 0.29.0 at equal time
+  (seeds 1-3, every answer feasible):
+
+  | Instances | Time each | 0.29.0 | Now |
+  |---|---|---|---|
+  | X, 302 to 1,000 customers (4) | 10 s | 3.1 % over the best known cost | 1.1 % |
+  | Solomon (56) | 1 s | 8.75 routes, 1.9 % under the best known distance | 8.62 routes, 3.2 % under |
+  | Solomon, fixed cost 1000 (56) | 1 s | 7.90 routes, cost 8,928 | 7.66 routes, cost 8,671 |
+  | Li & Lim, 100 tasks (56) | 1 s | 7.42 routes, 1.9 % over the best known distance | 7.35 routes, 0.4 % over |
+  | Cordeau, several depots (33) | 1 s | 3.8 % over the best known distance | 3.6 % over |
+- `"alns"` makes 2,000 iterations by default instead of 500; each is shorter.
 - WebAssembly refusals name one place one way, whatever the reason: a NaN or infinity in the problem is refused at
   `customers[0].x`, as a value of the wrong type there already was, instead of `problem.customers[0].x`; a value of
   the wrong type in the solution to check is refused at `solution.routes[0]`, instead of `routes[0]`.

@@ -103,7 +103,7 @@
         },
         "max_iterations": {
           "default": null,
-          "description": "Maximum iterations for ALNS (default: 500).",
+          "description": "Maximum iterations for ALNS (default: 2000).",
           "format": "int128",
           "type": [
             "integer",

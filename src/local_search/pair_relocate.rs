@@ -106,6 +106,7 @@ pub fn pair_relocate_improve(
                     distances,
                     customers,
                     best_cost,
+                    || false,
                 );
                 if let Some((i, j, placed)) = found {
                     best = Some((to, i, j));

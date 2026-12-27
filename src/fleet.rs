@@ -162,10 +162,13 @@ pub(crate) fn cheapest_in_route(
         distances,
         customers,
         bound,
+        || false,
     )
 }
 
-/// [`cheapest_in_route`] for a route known to have room for the customer.
+/// [`cheapest_in_route`] for a route known to have room for the customer. A position for which
+/// `skip` answers `true` is not looked at.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cheapest_position(
     route: &[usize],
     limits: &RouteLimits,
@@ -174,6 +177,7 @@ pub(crate) fn cheapest_position(
     distances: &DistanceMatrix,
     customers: &[Customer],
     bound: f64,
+    mut skip: impl FnMut() -> bool,
 ) -> Option<(usize, f64)> {
     let depot = 0;
     let mut best_cost = bound;
@@ -185,6 +189,9 @@ pub(crate) fn cheapest_position(
             return None;
         }
         for pos in 0..=route.len() {
+            if skip() {
+                continue;
+            }
             let cost =
                 soft_insertion_cost(route, value, pos, customer_id, distances, customers, limits);
             if let Some(cost) = cost {
@@ -197,6 +204,9 @@ pub(crate) fn cheapest_position(
         return best_pos.map(|pos| (pos, best_cost));
     }
     for pos in 0..=route.len() {
+        if skip() {
+            continue;
+        }
         let prev = if pos == 0 { depot } else { route[pos - 1] };
         let next = if pos == route.len() {
             depot
@@ -253,6 +263,7 @@ pub(crate) fn cheapest_pair_insertion(
             distances,
             customers,
             best.map_or(f64::INFINITY, |b| b.3),
+            || false,
         );
         if let Some((i, j, cost)) = found {
             best = Some((ri, i, j, cost));
@@ -267,7 +278,7 @@ pub(crate) fn cheapest_pair_insertion(
 /// `pickup_position <= delivery_position`), so that the route stays within `capacity` along the
 /// way and keeps every window, limit and pair in order. The increase is that of the route's
 /// priced distance; the first position among equals. `None` when the route cannot take the pair,
-/// or no placement beats `bound`.
+/// or no placement beats `bound`. A pickup position for which `skip` answers `true` is not looked at.
 ///
 /// # Complexity
 /// O(L²) placements of a route of `L` stops. A delivery position that follows an overload or a
@@ -286,6 +297,7 @@ pub(crate) fn cheapest_pair_in_route(
     distances: &DistanceMatrix,
     customers: &[Customer],
     bound: f64,
+    mut skip: impl FnMut() -> bool,
 ) -> Option<(usize, usize, f64)> {
     let value = effective_cost(route, depot, distances, customers, limits);
     if !value.is_finite() || route_peak_load(route, customers) > capacity {
@@ -321,6 +333,9 @@ pub(crate) fn cheapest_pair_in_route(
             load += load_change(customers, route[i - 1]);
             time = leave(time, prev, route[i - 1])?;
             prev = route[i - 1];
+        }
+        if skip() {
+            continue;
         }
         let Some(mut with_pair) = leave(time, prev, pickup) else {
             continue;
@@ -635,6 +650,7 @@ mod tests {
                 &dm,
                 &customers,
                 f64::INFINITY,
+                || false,
             );
             assert_eq!(found.is_some(), best.is_some(), "round {round}");
             if let (Some(f), Some(b)) = (found, best) {
