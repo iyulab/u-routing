@@ -14,6 +14,8 @@ The .NET client is `URouting` 0.27.0.
 
 ### Added
 
+- The NuGet and npm packages carry `LICENSE` and `THIRD-PARTY-NOTICES`: the crates compiled into the native libraries
+  and the WebAssembly module, with their licence texts, taken from the build being packed.
 - `alns::destroy::StringRemoval` (and `Destroy::Strings`): adjacent string removal (Christiaens & Vanden Berghe 2020) --
   strings of consecutive customers out of routes near each other, about ten customers an iteration whatever the size of
   the instance.
