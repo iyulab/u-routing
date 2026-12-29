@@ -16,7 +16,10 @@
 //! `distances` and as many vehicles as customers (the set fixes no fleet),
 //! then `urouting_check_solution` on the answer. `generations` sets
 //! `config.max_generations` (default: the service's); `seeds` defaults to `1`
-//! (a comma list runs each). The cost is the answer's `total_distance`.
+//! (a comma list runs each). The answer is also checked here from the file
+//! alone: each customer once, loads within the capacity, the cost recomputed.
+//! `violations` counts what either check finds, `unassigned` the customers on
+//! no route -- which the entry point accepts when the answer reports them.
 //!
 //! Environment: `CVRPLIB_METHOD` (`ga` by default; `alns` reads `generations` as
 //! `config.max_iterations`; `savings` and the other one-pass methods read neither),
@@ -69,6 +72,36 @@ fn read(path: &std::path::Path) -> (Vec<(f64, f64, i64)>, i64) {
     (points, capacity)
 }
 
+/// (cost, violations, customers served exactly once) of the routes, from the
+/// instance alone.
+fn own_check(points: &[(f64, f64, i64)], capacity: i64, routes: &Value) -> (f64, usize, usize) {
+    let mut seen = vec![0usize; points.len()];
+    let (mut cost, mut violations) = (0.0, 0);
+    let leg = |a: usize, b: usize| {
+        let (dx, dy) = (points[a].0 - points[b].0, points[a].1 - points[b].1);
+        (dx * dx + dy * dy).sqrt().round()
+    };
+    for route in routes.as_array().expect("a list of routes") {
+        let (mut previous, mut load) = (0, 0);
+        for id in route.as_array().expect("a list of customers") {
+            let id = id.as_u64().expect("a customer's id") as usize;
+            if id == 0 || id >= points.len() {
+                violations += 1;
+                continue;
+            }
+            seen[id] += 1;
+            load += points[id].2;
+            cost += leg(previous, id);
+            previous = id;
+        }
+        cost += leg(previous, 0);
+        violations += usize::from(load > capacity);
+    }
+    violations += seen.iter().filter(|&&times| times > 1).count();
+    let served = seen.iter().filter(|&&times| times == 1).count();
+    (cost, violations, served)
+}
+
 fn call(
     entry: unsafe extern "C" fn(*const std::os::raw::c_char, *mut *mut std::os::raw::c_char) -> i32,
     request: &Value,
@@ -117,7 +150,7 @@ fn main() {
         .collect();
     names.sort();
 
-    println!("instance,seed,routes,cost,best,gap_pct,violations,ms");
+    println!("instance,seed,routes,cost,best,gap_pct,violations,ms,unassigned");
     let mut gaps = Vec::new();
     for path in &names {
         let name = path.file_stem().and_then(|n| n.to_str()).expect("a name");
@@ -178,15 +211,18 @@ fn main() {
                     "total_cost": solution["total_cost"],
                 } }),
             );
-            let violations = check["violations"].as_array().map_or(usize::MAX, Vec::len);
+            let (cost, own, served) = own_check(&points, capacity, &solution["routes"]);
+            let reported = solution["total_distance"].as_f64() == Some(cost);
+            let violations =
+                check["violations"].as_array().map_or(1, Vec::len) + own + usize::from(!reported);
+            let unassigned = points.len() - 1 - served;
             let routes = solution["routes"].as_array().map_or(0, Vec::len);
-            let cost = solution["total_distance"].as_f64().unwrap_or(f64::NAN);
             let gap = best.map(|b| 100.0 * (cost - b) / b);
             if let Some(g) = gap {
                 gaps.push(g);
             }
             println!(
-                "{name},{seed},{routes},{cost},{},{},{violations},{ms}",
+                "{name},{seed},{routes},{cost},{},{},{violations},{ms},{unassigned}",
                 best.map_or(String::new(), |b| b.to_string()),
                 gap.map_or(String::new(), |g| format!("{g:.2}")),
             );
