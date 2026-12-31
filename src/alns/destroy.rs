@@ -409,16 +409,31 @@ impl DestroyOperator<RoutingSolution> for StringRemoval {
         rng: &mut R,
     ) -> RoutingSolution {
         let mut sol = solution.clone();
-        let served: Vec<(usize, usize)> = sol
-            .routes()
+        let removed = self.take_strings(sol.routes_mut(), rng);
+        sol.unassigned_mut().extend(removed);
+        sol.remove_empty_routes();
+        sol
+    }
+}
+
+impl StringRemoval {
+    /// Takes strings of customers near one another out of `routes` and returns them. A route may
+    /// be left empty.
+    pub(super) fn take_strings<R: Rng>(
+        &self,
+        routes: &mut [Vec<usize>],
+        rng: &mut R,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        let served: Vec<(usize, usize)> = routes
             .iter()
             .enumerate()
             .flat_map(|(r, route)| route.iter().map(move |&c| (c, r)))
             .collect();
         if served.is_empty() {
-            return sol;
+            return out;
         }
-        let used = sol.routes().iter().filter(|r| !r.is_empty()).count();
+        let used = routes.iter().filter(|r| !r.is_empty()).count();
         let longest = Self::LONGEST.min(served.len() as f64 / used as f64);
         let most_strings = 4.0 * Self::MEAN_REMOVED / (1.0 + longest) - 1.0;
         let strings = rng.random_range(1.0..most_strings + 1.0) as usize;
@@ -430,7 +445,7 @@ impl DestroyOperator<RoutingSolution> for StringRemoval {
             .collect();
         near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
-        let mut opened = vec![false; sol.routes().len()];
+        let mut opened = vec![false; routes.len()];
         let mut left = strings;
         for (_, customer, r) in near {
             if left == 0 {
@@ -440,7 +455,7 @@ impl DestroyOperator<RoutingSolution> for StringRemoval {
                 continue;
             }
             left -= 1;
-            let route = &mut sol.routes_mut()[r];
+            let route = &mut routes[r];
             let size = route.len();
             let length = rng.random_range(1.0..longest.min(size as f64) + 1.0) as usize;
             // A split string spans `kept` more customers and leaves them where they are.
@@ -465,11 +480,9 @@ impl DestroyOperator<RoutingSolution> for StringRemoval {
                 let middle: Vec<usize> = removed.drain(from..from + kept).collect();
                 route.splice(start..start, middle);
             }
-            sol.unassigned_mut().extend(removed);
+            out.extend(removed);
         }
-
-        sol.remove_empty_routes();
-        sol
+        out
     }
 }
 

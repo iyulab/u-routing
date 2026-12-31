@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::alns::destroy::StringRemoval;
 use crate::alns::repair::BlinkInsertion;
-use crate::alns::{fewer_routes, RoutingAlnsProblem, RoutingSolution};
+use crate::alns::{fewer_routes, mixed_fleet, RoutingAlnsProblem, RoutingSolution};
 use crate::assignment::{assign_types, RouteDemand, VehicleType};
 use crate::balance::{self, Balance, Quantity, RouteFigures};
 use crate::constructive::{
@@ -1231,16 +1231,20 @@ fn plan_one_depot(
     // the fleet, and a fleet of several kinds is then given its vehicles route
     // by route (see `assign_fleet`). Which kind to plan with decides how good the
     // plan can be, so each kind that can carry the largest customer gets a turn
-    // and the best plan stands -- never worse than the best one kind alone.
+    // and the best plan stands -- never worse than the best one kind alone. ALNS
+    // goes on from there with a kind of its own for every route (`solve_mixed`).
     let templates: Vec<usize> = if fleet.len() > 1 && method != Method::NearestNeighbor {
         planning_kinds(fleet, customers)
     } else {
         vec![planning_vehicle(vehicles)]
     };
-    // A time limit is the run's whole, shared among the plans it makes.
-    let shared = (templates.len() > 1)
-        .then(|| config.with_time_share(templates.len()))
-        .flatten();
+    let mixed = fleet.len() > 1 && method == Method::Alns;
+    let whole = config;
+    let deadline = Deadline::start(time_limit(method, whole)?);
+    // A time limit is the run's whole, shared among the plans it makes. Those that only
+    // start the search over the mixed fleet get a tenth of it together.
+    let parts = templates.len() * if mixed { MIXED_START_PARTS } else { 1 };
+    let shared = (parts > 1).then(|| config.with_time_share(parts)).flatten();
     let config = shared.as_ref().unwrap_or(config);
     let mut chosen: Option<(Plan, usize, f64)> = None;
     // The one-pass methods are greedy, and what greed does with a soft window is no better than
@@ -1262,6 +1266,51 @@ fn plan_one_depot(
         .iter()
         .flat_map(|&planner| sets.iter().map(move |&set| (planner, set)))
         .collect();
+    let consider = |plan: Plan, chosen: &mut Option<(Plan, usize, f64)>| {
+        // Every method ends on the same objective: moves between its routes
+        // while they lower cost + weight × the busiest route.
+        let plan = match balance {
+            Some(b) => {
+                let (routes, kinds) =
+                    balance::improve(plan.routes, plan.vehicles, vehicles, customers, dm, b);
+                Plan {
+                    routes,
+                    vehicles: kinds,
+                    ..plan
+                }
+            }
+            None => plan,
+        };
+        // The plan that leaves fewer customers out wins, then the one with the
+        // lower objective (the cost, without a balance).
+        let served: usize = plan.routes.iter().map(Vec::len).sum();
+        let cost: f64 = plan
+            .routes
+            .iter()
+            .zip(&plan.vehicles)
+            .map(|(r, &v)| vehicles[v].route_cost(priced_distance(r, dm, customers)))
+            .sum();
+        let cost = match balance {
+            Some(b) => {
+                let equity = plan
+                    .routes
+                    .iter()
+                    .zip(&plan.vehicles)
+                    .map(|(r, &v)| {
+                        RouteFigures::of(r, dm, customers).workload(b.quantity, &vehicles[v])
+                    })
+                    .fold(0.0, f64::max);
+                cost + b.weight * equity
+            }
+            None => cost,
+        };
+        let better = chosen
+            .as_ref()
+            .is_none_or(|(_, s, c)| served > *s || (served == *s && cost < *c));
+        if better {
+            *chosen = Some((plan, served, cost));
+        }
+    };
     for (planner, set) in attempts {
         let plan = match method {
             Method::NearestNeighbor => solve_nn(set, dm, fleet),
@@ -1314,48 +1363,16 @@ fn plan_one_depot(
         } else {
             plan
         };
-        // Every method ends on the same objective: moves between its routes
-        // while they lower cost + weight × the busiest route.
-        let plan = match balance {
-            Some(b) => {
-                let (routes, kinds) =
-                    balance::improve(plan.routes, plan.vehicles, vehicles, customers, dm, b);
-                Plan {
-                    routes,
-                    vehicles: kinds,
-                    ..plan
-                }
-            }
-            None => plan,
-        };
-        // The plan that leaves fewer customers out wins, then the one with the
-        // lower objective (the cost, without a balance).
-        let served: usize = plan.routes.iter().map(Vec::len).sum();
-        let cost: f64 = plan
-            .routes
-            .iter()
-            .zip(&plan.vehicles)
-            .map(|(r, &v)| vehicles[v].route_cost(priced_distance(r, dm, customers)))
-            .sum();
-        let cost = match balance {
-            Some(b) => {
-                let equity = plan
-                    .routes
-                    .iter()
-                    .zip(&plan.vehicles)
-                    .map(|(r, &v)| {
-                        RouteFigures::of(r, dm, customers).workload(b.quantity, &vehicles[v])
-                    })
-                    .fold(0.0, f64::max);
-                cost + b.weight * equity
-            }
-            None => cost,
-        };
-        let better = chosen
-            .as_ref()
-            .is_none_or(|(_, s, c)| served > *s || (served == *s && cost < *c));
-        if better {
-            chosen = Some((plan, served, cost));
+        consider(plan, &mut chosen);
+    }
+    if mixed {
+        let (start, _, _) = chosen.as_ref().expect("at least one plan is made");
+        let most = max_vehicles.unwrap_or(usize::MAX);
+        let plan = solve_mixed(start, customers, dm, fleet, most, whole, &deadline)?;
+        let stop_reason = plan.stop_reason;
+        consider(plan, &mut chosen);
+        if let Some((plan, _, _)) = &mut chosen {
+            plan.stop_reason = stop_reason;
         }
     }
     let (plan, _, _) = chosen.expect("at least one plan is made");
@@ -3452,12 +3469,77 @@ fn solve_alns(
     })
 }
 
+/// The search over a fleet of several kinds, from `start`: every route has a kind of its own
+/// all along and is priced as that vehicle's.
+fn solve_mixed(
+    start: &Plan,
+    customers: &[Customer],
+    dm: &DistanceMatrix,
+    fleet: &[VehicleType],
+    max_routes: usize,
+    cfg: &InputConfig,
+    deadline: &Deadline,
+) -> Result<Plan, ServiceError> {
+    let method = Method::Alns;
+    let max_iterations = match cfg.max_iterations {
+        Some(n) => runner_count(method, "config.max_iterations", n, |n| {
+            AlnsConfig::default().with_max_iterations(n).validate()
+        })?,
+        None => ALNS_ITERATIONS,
+    };
+    let legs: usize = start.routes.iter().map(|r| r.len() + 1).sum();
+    let cost: f64 = start
+        .routes
+        .iter()
+        .zip(&start.vehicles)
+        .map(|(r, &k)| {
+            fleet[k]
+                .vehicle()
+                .route_cost(priced_distance(r, dm, customers))
+        })
+        .sum();
+    let warm = alns_warmth(cost, legs);
+    let mut config = AlnsConfig::default()
+        .with_max_iterations(max_iterations)
+        .with_temperature(
+            warm,
+            alns_cooling_rate(max_iterations, ALNS_COOLING),
+            warm * ALNS_COOLING,
+        );
+    if let Some(seed) = seed(method, cfg)? {
+        config = config.with_seed(seed);
+    }
+    if let Some(ms) = deadline.remaining_ms() {
+        config = config.with_time_limit_ms(ms.max(1));
+    }
+    let found = mixed_fleet(
+        customers,
+        dm,
+        fleet,
+        max_routes,
+        &start.routes,
+        &start.vehicles,
+        &config,
+    )
+    .map_err(|e| settings_refused(method, e))?;
+    Ok(Plan {
+        routes: found.routes,
+        vehicles: found.kinds,
+        method,
+        stop_reason: found.stop_reason,
+    })
+}
+
 // ============================================================================
 // Tests (native — exercise the solver functions directly)
 // ============================================================================
 
 /// The ALNS iterations of a request that names no number.
 const ALNS_ITERATIONS: usize = 2000;
+
+/// With a mixed fleet, the plans of one kind that start the search get one part in this many of
+/// the time.
+const MIXED_START_PARTS: usize = 10;
 
 /// The share of its start the ALNS temperature ends at.
 const ALNS_COOLING: f64 = 0.01;
@@ -3472,7 +3554,12 @@ fn alns_start_temperature(start: &RoutingSolution, route_cost: f64) -> f64 {
         routes += 1;
     }
     let cost = start.total_distance() + route_cost * routes as f64;
-    // Every customer at the depot costs nothing: any temperature above zero does.
+    alns_warmth(cost, legs)
+}
+
+/// Three quarters of `cost` per leg. Every customer at the depot costs nothing: any temperature
+/// above zero does.
+fn alns_warmth(cost: f64, legs: usize) -> f64 {
     (0.75 * cost / legs.max(1) as f64).max(f64::MIN_POSITIVE / ALNS_COOLING)
 }
 
@@ -4457,6 +4544,85 @@ mod tests {
             for (route, summary) in out.route_summaries.iter().enumerate() {
                 let capacity = [10, 40][out.route_vehicles[route]];
                 assert!(summary.load <= capacity, "{method}: route {route}");
+            }
+        }
+    }
+
+    /// ALNS over a mixed fleet keeps every rule a customer, a vehicle or the request can state,
+    /// and its plan is never dearer than that of any one of the kinds alone.
+    #[test]
+    fn alns_over_a_mixed_fleet_keeps_every_rule_and_beats_each_kind_alone() {
+        for rule in [
+            "none", "windows", "soft", "distance", "duration", "routes", "balance",
+        ] {
+            for seed in 0..3 {
+                let place = |i: usize| ((i * 37 % 41) as f64, (i * (23 + seed) % 43) as f64);
+                let customers: Vec<InputCustomer> = (1..=24)
+                    .map(|i| {
+                        let (x, y) = place(i);
+                        let mut c =
+                            serde_json::json!({ "id": i, "x": x, "y": y, "demand": 1 + i * 7 % 9 });
+                        let ready = (i * 31 % 90) as f64;
+                        match rule {
+                            "windows" => {
+                                c["time_window"] = serde_json::json!([ready, ready + 60.0])
+                            }
+                            "soft" => {
+                                c["time_window"] = serde_json::json!([ready, ready + 20.0]);
+                                c["lateness_penalty"] = serde_json::json!(0.5);
+                            }
+                            _ => {}
+                        }
+                        customer(c)
+                    })
+                    .collect();
+                let kinds: Vec<InputVehicle> = [
+                    (12, 8.0, 1.0, 130.0),
+                    (30, 40.0, 1.3, 170.0),
+                    (60, 90.0, 1.8, 210.0),
+                ]
+                .into_iter()
+                .map(|(capacity, fixed, per_distance, limit)| {
+                    let mut v = serde_json::json!({
+                        "capacity": capacity, "fixed_cost": fixed, "cost_per_distance": per_distance
+                    });
+                    match rule {
+                        "distance" => v["max_distance"] = serde_json::json!(limit),
+                        "duration" => v["max_duration"] = serde_json::json!(limit),
+                        _ => {}
+                    }
+                    vehicle(v)
+                })
+                .collect();
+                let mut config: InputConfig = serde_json::from_value(
+                    serde_json::json!({ "seed": seed, "max_iterations": 150 }),
+                )
+                .expect("valid config");
+                match rule {
+                    "routes" => config.max_vehicles = Some(6),
+                    "balance" => {
+                        config.balance = serde_json::from_value(
+                            serde_json::json!({ "quantity": "distance", "weight": 1.0 }),
+                        )
+                        .expect("valid balance");
+                    }
+                    _ => {}
+                }
+                let (out, violations) = solved_and_checked(&customers, &kinds, "alns", &config);
+                assert!(violations.is_empty(), "{rule} {seed}: {violations:?}");
+                let value = |o: &VrpOutput| o.objective.unwrap_or(o.total_cost);
+                for kind in &kinds {
+                    let one = std::slice::from_ref(kind);
+                    let (alone, _) = solved_and_checked(&customers, one, "alns", &config);
+                    assert!(
+                        out.unassigned.len() < alone.unassigned.len()
+                            || (out.unassigned.len() == alone.unassigned.len()
+                                && value(&out) <= value(&alone) + 1e-6),
+                        "{rule} {seed}: {} against {}",
+                        value(&out),
+                        value(&alone)
+                    );
+                }
             }
         }
     }

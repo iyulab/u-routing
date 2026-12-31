@@ -663,7 +663,7 @@ pub struct BlinkInsertion {
 
 impl BlinkInsertion {
     /// How often a position is not seen.
-    const BLINK: f64 = 0.01;
+    pub(super) const BLINK: f64 = 0.01;
 
     /// Creates a new insertion operator with blinks.
     pub fn new(distances: DistanceMatrix, customers: Vec<Customer>, capacity: i32) -> Self {
@@ -700,25 +700,30 @@ impl BlinkInsertion {
         self.max_routes = max_routes;
         self
     }
+}
 
-    /// Puts `units` in the order they are placed in: at random 4 times in 11, by demand 4, from
-    /// the farthest 2, from the nearest 1.
-    fn order<R: Rng>(&self, units: &mut [Unit], rng: &mut R) {
-        let first = |unit: &Unit| match *unit {
-            Unit::One(c) | Unit::Pair { pickup: c, .. } => c,
-        };
-        let demand = |unit: &Unit| self.customers[first(unit)].demand();
-        let reach = |unit: &Unit| self.distances.get(0, first(unit));
-        match rng.random_range(0..11u64) {
-            0..4 => {
-                for last in (1..units.len()).rev() {
-                    units.swap(last, rng.random_range(0..=last as u64) as usize);
-                }
+/// Puts `units` in the order they are placed in: at random 4 times in 11, by demand 4, from
+/// the farthest 2, from the nearest 1.
+pub(super) fn draw_order<R: Rng>(
+    units: &mut [Unit],
+    customers: &[Customer],
+    distances: &DistanceMatrix,
+    rng: &mut R,
+) {
+    let first = |unit: &Unit| match *unit {
+        Unit::One(c) | Unit::Pair { pickup: c, .. } => c,
+    };
+    let demand = |unit: &Unit| customers[first(unit)].demand();
+    let reach = |unit: &Unit| distances.get(0, first(unit));
+    match rng.random_range(0..11u64) {
+        0..4 => {
+            for last in (1..units.len()).rev() {
+                units.swap(last, rng.random_range(0..=last as u64) as usize);
             }
-            4..8 => units.sort_by_key(|unit| std::cmp::Reverse(demand(unit))),
-            8..10 => units.sort_by(|a, b| reach(b).total_cmp(&reach(a))),
-            _ => units.sort_by(|a, b| reach(a).total_cmp(&reach(b))),
         }
+        4..8 => units.sort_by_key(|unit| std::cmp::Reverse(demand(unit))),
+        8..10 => units.sort_by(|a, b| reach(b).total_cmp(&reach(a))),
+        _ => units.sort_by(|a, b| reach(a).total_cmp(&reach(b))),
     }
 }
 
@@ -749,7 +754,7 @@ impl RepairOperator<RoutingSolution> for BlinkInsertion {
         };
         let mut sol = solution.clone();
         let mut units = take_units(&mut sol, &self.customers);
-        self.order(&mut units, rng);
+        draw_order(&mut units, &self.customers, &self.distances, rng);
         sol.remove_empty_routes();
         let mut loads: Vec<i32> = sol.routes().iter().map(|r| cx.load(r)).collect();
 

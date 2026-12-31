@@ -8,6 +8,20 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `alns::mixed_fleet`: a search over a fleet of several kinds of vehicle in which every route has a kind of its own.
+  Insertions, moves between routes, tail exchanges, cutting a route in two and giving a customer a route of its own are
+  priced at `fixed_cost + cost_per_distance * distance` of the best vehicles left, within each kind's `count`. It
+  starts from a plan of the caller's and never returns a dearer one.
+
+### Changed
+
+- `"alns"` over several kinds of vehicle runs that search after the plans with one kind each, so it returns other, cheaper
+  plans than before for the same seed. On the 40 instances of Golden and Taillard (50 to 100 customers, 10 seconds) the
+  cost falls by 6 % on average: 2 % where every kind is unlimited, 13 % where each has a count. With one kind of vehicle
+  nothing changes. Without a time limit a run takes longer: one more search of `max_iterations`.
+
 ## [0.30.0] - 2026-12-28
 
 The .NET client is `URouting` 0.27.0.

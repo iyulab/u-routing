@@ -104,7 +104,7 @@ u-routing
 ├── local_search/    2-opt, or-opt, 3-opt, Relocate, 2-opt*
 ├── fleet.rs         Fixed fleet: empty the lightest routes into the rest
 ├── ga/              Giant tour + Split DP (+ time windows) + education + GaProblem bridge
-├── alns/            Random/Worst/Shaw/Route/String removal, Greedy/Regret/Blink insertion, fewer routes, local search + AlnsProblem bridge
+├── alns/            Random/Worst/Shaw/Route/String removal, Greedy/Regret/Blink insertion, fewer routes, mixed fleet, local search + AlnsProblem bridge
 └── service.rs       The request/response contract the WebAssembly, C and .NET bindings share
 ```
 
@@ -380,7 +380,12 @@ as that many in a row. `"savings"`, `"ga"` and `"alns"` plan once with each kind
 can carry the largest customer (a `time_limit_ms` is shared among those runs),
 give every route of each plan the kind that carries it cheapest within the
 counts, and keep the cheapest plan -- never dearer than the best single kind
-alone. A route no vehicle left can carry is cut for the kinds still available;
+alone. `"alns"` spends a tenth of the time on those plans and goes on from the
+cheapest with a kind of its own for every route: each step is priced at what the
+two routes it changes would cost with the best vehicles left (without a time
+limit, `max_iterations` counts for each of those plans and again for this search).
+With kinds that have a `count`, use `"alns"`: the other two shape their routes for
+one kind and can end well above it. A route no vehicle left can carry is cut for the kinds still available;
 what the fleet still cannot take is reported in `unassigned`, the lightest
 routes first.
 
