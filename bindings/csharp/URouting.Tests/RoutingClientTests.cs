@@ -225,6 +225,37 @@ public class RoutingClientTests
         Assert.Contains(split.Violations, v => v is PlanViolation.PairSplit { Pickup: 1, Delivery: 11 });
     }
 
+    [Theory]
+    [InlineData(RoutingMethod.NearestNeighbor)]
+    [InlineData(RoutingMethod.Savings)]
+    [InlineData(RoutingMethod.Genetic)]
+    [InlineData(RoutingMethod.Alns)]
+    public void A_vehicle_visits_only_the_customers_it_has_the_skills_for(RoutingMethod method)
+    {
+        // 1 and 2 stand side by side, and so do 3 and 4, but no vehicle can do both of a couple.
+        var request = new VrpRequest([new(0, 0)],
+            [
+                new(1, 10, 0, Skills: ["gas"]), new(2, 11, 0, Skills: ["lift"]),
+                new(3, -10, 0, Skills: ["gas"]), new(4, -11, 0, Skills: ["lift"]),
+                new(5, 5, 0, Skills: ["gas", "lift"]),
+            ])
+        {
+            Vehicles = [new(Count: 1, Skills: ["gas"]), new(Count: 1, Skills: ["lift"])],
+            Method = method,
+        };
+        var plan = _client.SolveVrp(request);
+        Assert.Equal([5L], plan.Unassigned);
+        foreach (var (route, vehicle) in plan.Routes.Zip(plan.RouteVehicles))
+            Assert.Equal(vehicle == 0 ? [1L, 3L] : [2L, 4L], route.Order());
+        Assert.True(_client.CheckSolution(request, VrpPlan.Of(plan)).Feasible);
+
+        var wrong = _client.CheckSolution(request,
+            new VrpPlan([[1L, 2L]]) { RouteVehicles = [0], Unassigned = [3, 4, 5] });
+        var missing = Assert.IsType<PlanViolation.SkillMissing>(Assert.Single(wrong.Violations));
+        Assert.Equal((0, 2L, 0L), (missing.Route, missing.Customer, missing.Vehicle));
+        Assert.Equal(["lift"], missing.Skills);
+    }
+
     [Fact]
     public void A_delivery_the_engine_cannot_pair_is_refused_where_it_is_given()
     {

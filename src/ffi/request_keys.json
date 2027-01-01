@@ -32,6 +32,7 @@
                   "id": {},
                   "lateness_penalty": {},
                   "service_time": {},
+                  "skills": {},
                   "time_window": {},
                   "x": {},
                   "y": {}
@@ -65,7 +66,8 @@
                   "depot": {},
                   "fixed_cost": {},
                   "max_distance": {},
-                  "max_duration": {}
+                  "max_duration": {},
+                  "skills": {}
                 }
               }
             }
@@ -113,6 +115,7 @@
               "id": {},
               "lateness_penalty": {},
               "service_time": {},
+              "skills": {},
               "time_window": {},
               "x": {},
               "y": {}
@@ -153,7 +156,8 @@
               "depot": {},
               "fixed_cost": {},
               "max_distance": {},
-              "max_duration": {}
+              "max_duration": {},
+              "skills": {}
             }
           }
         }

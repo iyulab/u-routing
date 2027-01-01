@@ -30,6 +30,34 @@ pub(crate) struct Built {
     pub(crate) unassigned: Vec<usize>,
 }
 
+/// The problem of `rows` alone, a depot first and then customers: their table, renumbered by
+/// position in `rows`, and their distances.
+pub(crate) fn subproblem(
+    customers: &[Customer],
+    distances: &DistanceMatrix,
+    rows: &[usize],
+) -> (Vec<Customer>, DistanceMatrix) {
+    // A pair's partner is named by its new row.
+    let mut slot = vec![None; customers.len()];
+    for (k, &r) in rows.iter().enumerate() {
+        slot[r] = Some(k);
+    }
+    let table = rows
+        .iter()
+        .enumerate()
+        .map(|(k, &r)| {
+            let c = &customers[r];
+            c.placed(k, k == 0).with_partner(
+                c.delivery_index()
+                    .and_then(|g| slot.get(g).copied().flatten()),
+                c.pickup_index()
+                    .and_then(|g| slot.get(g).copied().flatten()),
+            )
+        })
+        .collect();
+    (table, distances.restricted(rows))
+}
+
 /// Gives every customer to a depot and has `plan` make each depot's routes,
 /// offering what a depot could not serve to the customer's next-nearest depot
 /// (see [`construct_by_depot`], which is this with a construction heuristic as
@@ -96,25 +124,8 @@ pub(crate) fn by_depot<E>(
                 let mut rows = Vec::with_capacity(members.len() + 1);
                 rows.push(d);
                 rows.extend_from_slice(&members);
-                // The table renumbers its rows: a pair's partner is named by its new row.
-                let mut slot = vec![None; n];
-                for (k, &r) in rows.iter().enumerate() {
-                    slot[r] = Some(k);
-                }
-                let table: Vec<Customer> = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &r)| {
-                        let c = &customers[r];
-                        c.placed(k, k == 0).with_partner(
-                            c.delivery_index()
-                                .and_then(|g| slot.get(g).copied().flatten()),
-                            c.pickup_index()
-                                .and_then(|g| slot.get(g).copied().flatten()),
-                        )
-                    })
-                    .collect();
-                let share = plan(d, &table, &distances.restricted(&rows), &fleet[d])?;
+                let (table, sub_distances) = subproblem(customers, distances, &rows);
+                let share = plan(d, &table, &sub_distances, &fleet[d])?;
                 Built {
                     routes: share
                         .routes

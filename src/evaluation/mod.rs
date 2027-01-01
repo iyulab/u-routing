@@ -9,7 +9,7 @@ pub use evaluator::RouteEvaluator;
 pub(crate) use schedule::BreakClock;
 
 use crate::distance::DistanceMatrix;
-use crate::models::{Customer, Vehicle, VehicleBreak};
+use crate::models::{Customer, SkillSet, Vehicle, VehicleBreak};
 
 /// Whether any customer carries a time window.
 pub fn has_time_windows(customers: &[Customer]) -> bool {
@@ -143,6 +143,9 @@ pub struct RouteLimits {
     /// and the searches that add a customer to a route check that sum themselves. `None`: not
     /// checked.
     pub capacity: Option<i32>,
+    /// The skills of the vehicle: a route through a customer that asks for one not among them is
+    /// not allowed. `None`: not checked.
+    pub skills: Option<SkillSet>,
 }
 
 impl RouteLimits {
@@ -152,6 +155,7 @@ impl RouteLimits {
         max_duration: None,
         rest: None,
         capacity: None,
+        skills: None,
     };
 
     /// The limits `vehicle` sets.
@@ -161,11 +165,45 @@ impl RouteLimits {
             max_duration: vehicle.max_duration(),
             rest: vehicle.rest(),
             capacity: Some(vehicle.capacity()),
+            skills: Some(vehicle.skills()),
         }
     }
 
+    /// A vehicle of `capacity` that sets these limits, for what plans with a vehicle. Limits that do
+    /// not check the skills give a vehicle that has every one.
+    pub(crate) fn vehicle(&self, capacity: i32) -> Vehicle {
+        // Every field by name: a limit added later and left out here would silently plan with
+        // another vehicle.
+        let RouteLimits {
+            max_distance,
+            max_duration,
+            rest,
+            capacity: _,
+            skills,
+        } = *self;
+        let mut vehicle = Vehicle::new(0, capacity)
+            .with_skills(skills.unwrap_or_else(|| SkillSet::from_bits(u128::MAX)));
+        if let Some(max) = max_distance {
+            vehicle = vehicle.with_max_distance(max);
+        }
+        if let Some(max) = max_duration {
+            vehicle = vehicle.with_max_duration(max);
+        }
+        if let Some(rest) = rest {
+            vehicle = vehicle.with_break(rest);
+        }
+        vehicle
+    }
+
+    /// Whether the vehicle may visit `customer`, going by the skills it asks for.
+    #[inline]
+    pub fn may_visit(&self, customer: &Customer) -> bool {
+        self.skills.is_none_or(|has| has.covers(customer.skills()))
+    }
+
     /// Whether nothing is set: no limit, no break. (The capacity is not a limit in this sense: it
-    /// is only checked for routes with pairs, which [`route_checks_needed`] asks about anyway.)
+    /// is only checked for routes with pairs, and the skills only matter where a customer asks for
+    /// one: [`route_checks_needed`] asks about both.)
     pub fn is_unlimited(&self) -> bool {
         self.max_distance.is_none() && self.max_duration.is_none() && self.rest.is_none()
     }
@@ -180,10 +218,14 @@ impl RouteLimits {
 
 /// Whether a search has to ask [`route_feasible`] about its candidates at all:
 /// only when a customer has a time window, the vehicle sets a limit, or a
-/// customer belongs to a pickup-delivery pair. Without any of them, every
-/// sequence is feasible apart from capacity.
+/// customer belongs to a pickup-delivery pair or asks for a skill the vehicle
+/// does not have. Without any of them, every sequence is feasible apart from
+/// capacity.
 pub fn route_checks_needed(customers: &[Customer], limits: &RouteLimits) -> bool {
-    has_time_windows(customers) || !limits.is_unlimited() || has_pairs(customers)
+    has_time_windows(customers)
+        || !limits.is_unlimited()
+        || has_pairs(customers)
+        || !customers.iter().all(|c| limits.may_visit(c))
 }
 
 /// Whether the pairs a route touches are whole on it: every pickup on the route has its delivery
@@ -260,7 +302,8 @@ fn pair_load_fits(route: &[usize], customers: &[Customer], limits: &RouteLimits)
 /// own), waiting for a window that has not opened, and service before
 /// moving on, and keeps every pickup-delivery pair whole and in order
 /// ([`pairs_ordered`]) within the capacity at every stop ([`RouteLimits::capacity`]; the capacity of
-/// a route without pairs is not checked here). O(n), and allocation-free but
+/// a route without pairs is not checked here), and visits no customer that asks for a skill the
+/// vehicle does not have ([`RouteLimits::skills`]). O(n), and allocation-free but
 /// for a long route with pairs, so a search can ask it about every candidate
 /// move.
 pub fn route_feasible(
@@ -273,6 +316,7 @@ pub fn route_feasible(
     if let Some(rest) = &limits.rest {
         return pairs_ordered(route, customers)
             && pair_load_fits(route, customers, limits)
+            && route.iter().all(|&c| limits.may_visit(&customers[c]))
             && schedule::schedule(route, depot, distances, customers, rest)
                 .is_some_and(|s| limits.allow(s.distance, s.duration));
     }
@@ -284,6 +328,9 @@ pub fn route_feasible(
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
+        if !limits.may_visit(customer) {
+            return false;
+        }
         if !paired && in_pair(customer) {
             paired = true;
             if !pairs_ordered(route, customers) {
@@ -350,8 +397,8 @@ pub(crate) fn effective_cost(
 }
 
 /// The distance, duration and lateness of a route `depot → route[0] → … →
-/// depot`, or `None` if it is not allowed: a late arrival at a hard window, or a
-/// limit of `limits` broken. The clock and the allowed set are those of
+/// depot`, or `None` if it is not allowed: a late arrival at a hard window, a customer the vehicle
+/// has not the skills for, or a limit of `limits` broken. The clock and the allowed set are those of
 /// [`route_feasible`] -- `route_eval(…).is_some()` is `route_feasible(…)` -- and
 /// the totals are those of [`RouteEvaluator::build_route`]. Capacity is checked as in
 /// [`route_feasible`]. O(n), allocating as it does.
@@ -363,7 +410,10 @@ pub fn route_eval(
     limits: &RouteLimits,
 ) -> Option<RouteEval> {
     if let Some(rest) = &limits.rest {
-        if !pairs_ordered(route, customers) || !pair_load_fits(route, customers, limits) {
+        if !pairs_ordered(route, customers)
+            || !pair_load_fits(route, customers, limits)
+            || !route.iter().all(|&c| limits.may_visit(&customers[c]))
+        {
             return None;
         }
         let s = schedule::schedule(route, depot, distances, customers, rest)?;
@@ -385,6 +435,9 @@ pub fn route_eval(
         distance += distances.get(prev, cid);
         let arrival = time + distances.travel_time(prev, cid);
         let customer = &customers[cid];
+        if !limits.may_visit(customer) {
+            return None;
+        }
         if !paired && in_pair(customer) {
             paired = true;
             if !pairs_ordered(route, customers) {

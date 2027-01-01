@@ -10,7 +10,7 @@ use u_metaheur::Deadline;
 use crate::constructive::clarke_wright_savings;
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{lateness_bound, RouteLimits};
-use crate::models::{Customer, Vehicle};
+use crate::models::Customer;
 
 use super::improve::{nearest, Improver};
 use super::solution_repr::RoutingSolution;
@@ -138,19 +138,7 @@ impl AlnsProblem for RoutingAlnsProblem {
         // too short to finish an iteration would hand it back as the answer. The routes keep
         // the time windows and the vehicle's limits (the repair operators only ever insert
         // feasibly, so a late or too-long seed would stay that way).
-        let vehicle = Vehicle::new(0, self.capacity);
-        let vehicle = match self.limits.max_distance {
-            Some(d) => vehicle.with_max_distance(d),
-            None => vehicle,
-        };
-        let vehicle = match self.limits.max_duration {
-            Some(t) => vehicle.with_max_duration(t),
-            None => vehicle,
-        };
-        let vehicle = match self.limits.rest {
-            Some(rest) => vehicle.with_break(rest),
-            None => vehicle,
-        };
+        let vehicle = self.limits.vehicle(self.capacity);
         let seed = clarke_wright_savings(&self.customers, &self.distances, &vehicle);
 
         let routes: Vec<Vec<usize>> = seed.routes().iter().map(|r| r.customer_ids()).collect();
@@ -364,5 +352,29 @@ mod tests {
             served += route.len();
         }
         assert_eq!(served, 16);
+    }
+
+    #[test]
+    fn the_start_is_planned_with_the_skills_of_the_vehicle() {
+        use crate::models::SkillSet;
+        let skill = SkillSet::from_bits(1);
+        let mut customers = vec![Customer::depot(0.0, 0.0)];
+        for i in 1..=8usize {
+            customers.push(Customer::new(i, i as f64, 0.0, 1, 0.0).with_skills(skill));
+        }
+        let dm = DistanceMatrix::from_customers(&customers);
+        let start = |has: SkillSet| {
+            let limits = RouteLimits {
+                skills: Some(has),
+                ..RouteLimits::NONE
+            };
+            RoutingAlnsProblem::new(customers.clone(), dm.clone(), 4)
+                .with_limits(limits)
+                .initial_solution(&mut u_numflow::random::create_rng(1))
+        };
+        let able = start(skill);
+        assert!(able.unassigned().is_empty(), "{able:?}");
+        assert_eq!(able.routes().len(), 2, "{able:?}");
+        assert_eq!(start(SkillSet::NONE).unassigned().len(), 8);
     }
 }

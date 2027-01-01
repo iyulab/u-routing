@@ -33,22 +33,6 @@ use crate::models::{Customer, Solution, Vehicle};
 use super::split::split;
 use super::split_tw::split_tw;
 
-/// The vehicle every route of the GA is planned with: one capacity and one
-/// set of limits.
-pub(crate) fn route_vehicle(capacity: i32, limits: &RouteLimits) -> Vehicle {
-    let mut vehicle = Vehicle::new(0, capacity);
-    if let Some(max) = limits.max_distance {
-        vehicle = vehicle.with_max_distance(max);
-    }
-    if let Some(max) = limits.max_duration {
-        vehicle = vehicle.with_max_duration(max);
-    }
-    if let Some(rest) = limits.rest {
-        vehicle = vehicle.with_break(rest);
-    }
-    vehicle
-}
-
 /// Routes as one giant tour: the routes in order, then any customer none of
 /// them serves, so the tour stays a permutation of every customer.
 pub(crate) fn concatenate(routes: &[Vec<usize>], num_customers: usize) -> Vec<usize> {
@@ -150,7 +134,7 @@ mod tests {
             );
         }
         let dm = DistanceMatrix::from_customers(&customers);
-        let vehicle = route_vehicle(4, &RouteLimits::NONE);
+        let vehicle = RouteLimits::NONE.vehicle(4);
         let tour: Vec<usize> = (1..=8).collect();
         let limits = RouteLimits::NONE;
         let before = split_tw(&tour, &customers, &dm, 4, &limits, 0.0).total_distance;
@@ -164,22 +148,22 @@ mod tests {
     }
 
     #[test]
-    fn the_vehicle_of_a_route_keeps_the_drivers_break() {
+    fn the_vehicle_of_a_route_keeps_every_limit() {
         let rest = crate::models::VehicleBreak::new(5.0, 40.0, 20.0);
         let limits = RouteLimits {
+            max_distance: Some(80.0),
             max_duration: Some(100.0),
             rest: Some(rest),
-            ..RouteLimits::NONE
+            capacity: Some(10),
+            skills: Some(crate::models::SkillSet::from_bits(5)),
         };
-        let vehicle = route_vehicle(10, &limits);
-        assert_eq!(vehicle.rest(), Some(rest));
-        assert_eq!(
-            RouteLimits::of(&vehicle),
-            RouteLimits {
-                capacity: Some(10),
-                ..limits
-            }
-        );
+        let vehicle = limits.vehicle(10);
+        assert_eq!(RouteLimits::of(&vehicle), limits);
+        // Limits that do not check the skills rule no customer out.
+        let any = RouteLimits::of(&RouteLimits::NONE.vehicle(10));
+        let asks = Customer::new(1, 0.0, 0.0, 1, 0.0)
+            .with_skills(crate::models::SkillSet::from_bits(u128::MAX));
+        assert!(any.may_visit(&asks));
     }
 
     /// With the deadline already passed the education does nothing beyond the split: the
@@ -192,7 +176,7 @@ mod tests {
             customers.push(Customer::new(i, x, i as f64, 1, 0.0));
         }
         let dm = DistanceMatrix::from_customers(&customers);
-        let vehicle = route_vehicle(4, &RouteLimits::NONE);
+        let vehicle = RouteLimits::NONE.vehicle(4);
         let tour: Vec<usize> = (1..=8).collect();
         let split_only = split(&tour, &customers, &dm, 4, 0.0).total_distance;
 

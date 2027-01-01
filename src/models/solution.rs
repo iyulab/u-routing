@@ -50,6 +50,16 @@ pub enum ViolationType {
         /// Route index.
         route_index: usize,
     },
+    /// The route visits a customer that asks for skills its vehicle does not have
+    /// ([`Customer::skills`](crate::models::Customer::skills)).
+    SkillMissing {
+        /// Route index.
+        route_index: usize,
+        /// The customer.
+        customer_id: usize,
+        /// The route's vehicle.
+        vehicle_id: usize,
+    },
     /// A delivery is visited before its pickup on the same route.
     PairOrder {
         /// Route index.

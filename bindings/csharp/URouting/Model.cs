@@ -108,6 +108,11 @@ public readonly record struct TimeWindow(double Ready, double Due);
 /// ordinary customer. <see cref="RoutingMethod.NearestNeighbor"/>, <see cref="RoutingMethod.Savings"/> and
 /// <see cref="RoutingMethod.Alns"/> plan pairs, with one kind of vehicle per depot; the others refuse them.
 /// </para>
+/// <para>
+/// <paramref name="Skills"/> is what the visit asks of its vehicle, by name: only a vehicle whose
+/// <see cref="Vehicle.Skills"/> hold every one of them drives a route through this customer. One no vehicle
+/// has the skills (and the capacity) for is reported unassigned. <c>null</c> or empty asks for none.
+/// </para>
 /// </remarks>
 public sealed record Customer(
     long Id,
@@ -117,7 +122,8 @@ public sealed record Customer(
     double ServiceTime = 0,
     TimeWindow? TimeWindow = null,
     double? LatenessPenalty = null,
-    long? Delivery = null);
+    long? Delivery = null,
+    IReadOnlyList<string>? Skills = null);
 
 /// <summary>
 /// A vehicle. <see cref="Capacity"/> <c>null</c> means effectively unlimited; a
@@ -128,7 +134,9 @@ public sealed record Customer(
 /// cost trades distance for fewer routes. A vehicle stands for a <em>kind</em>:
 /// <see cref="Count"/> says how many vehicles of it there are (at least 1); <c>null</c> is as many as the
 /// plan needs. A fleet may mix kinds that differ in capacity, costs and limits -- but not in
-/// <see cref="Break"/>: every kind has the same one, or none.
+/// <see cref="Break"/>: every kind has the same one, or none. <see cref="Skills"/> names what the
+/// vehicle can do: it visits the customers whose <see cref="Customer.Skills"/> are all among them, and
+/// those that ask for none.
 /// </summary>
 public sealed record Vehicle(
     double? Capacity = null,
@@ -138,7 +146,8 @@ public sealed record Vehicle(
     double? CostPerDistance = null,
     int? Count = null,
     VehicleBreak? Break = null,
-    int? Depot = null);
+    int? Depot = null,
+    IReadOnlyList<string>? Skills = null);
 
 /// <summary>
 /// A rest the driver takes during every route of a vehicle: <see cref="Duration"/> long, starting
@@ -333,6 +342,7 @@ public sealed record PlanCheck(bool Feasible, IReadOnlyList<PlanViolation> Viola
 [JsonDerivedType(typeof(MaxDistanceExceeded), "max_distance_exceeded")]
 [JsonDerivedType(typeof(MaxDurationExceeded), "max_duration_exceeded")]
 [JsonDerivedType(typeof(BreakNotPlaceable), "break_not_placeable")]
+[JsonDerivedType(typeof(SkillMissing), "skill_missing")]
 [JsonDerivedType(typeof(PairOrder), "pair_order")]
 [JsonDerivedType(typeof(PairSplit), "pair_split")]
 [JsonDerivedType(typeof(UnknownCustomer), "unknown_customer")]
@@ -363,6 +373,11 @@ public abstract record PlanViolation
     /// when the break is due and no stop lets it start by its latest time without closing a hard window.
     /// </summary>
     public sealed record BreakNotPlaceable(int Route) : PlanViolation;
+    /// <summary>
+    /// The route visits a customer that asks for <paramref name="Skills"/> the route's vehicle does not
+    /// have (<see cref="Customer.Skills"/>, <see cref="Vehicle.Skills"/>).
+    /// </summary>
+    public sealed record SkillMissing(int Route, long Customer, long Vehicle, IReadOnlyList<string> Skills) : PlanViolation;
     /// <summary>The route visits the delivery before its pickup.</summary>
     public sealed record PairOrder(int Route, long Pickup, long Delivery) : PlanViolation;
     /// <summary>The pickup and its delivery are not on one route: on two routes, or one is unassigned.</summary>

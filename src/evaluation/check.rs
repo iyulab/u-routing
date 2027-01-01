@@ -23,7 +23,7 @@ const DISTANCE_TOLERANCE: f64 = 1e-6;
 /// Every way `solution` breaks its problem: each customer served exactly once
 /// or reported unassigned (and nothing else reported), each route's vehicle in
 /// the fleet and used as the fleet allows, no more routes than the fleet
-/// allows, each route within its vehicle's capacity, time windows, distance
+/// allows, each route within its vehicle's capacity, skills, time windows, distance
 /// and duration limits, and each route's reported distance
 /// (`Route::total_distance`) equal to its own. Empty means the plan is
 /// feasible as reported.
@@ -141,6 +141,7 @@ pub fn check_solution(
                 | ViolationType::TimeWindowViolated { route_index: r, .. }
                 | ViolationType::MaxDistanceExceeded { route_index: r, .. }
                 | ViolationType::MaxDurationExceeded { route_index: r, .. }
+                | ViolationType::SkillMissing { route_index: r, .. }
                 | ViolationType::PairOrder { route_index: r, .. }
                 | ViolationType::BreakNotPlaceable { route_index: r } => *r = route_index,
                 _ => {}

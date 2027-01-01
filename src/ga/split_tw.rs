@@ -108,7 +108,7 @@ pub fn split_tw(
             let cid = tour[j];
             load += customers[cid].demand();
 
-            if load > capacity {
+            if load > capacity || !limits.may_visit(&customers[cid]) {
                 break;
             }
 

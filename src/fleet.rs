@@ -29,7 +29,7 @@ use crate::evaluation::{
     effective_cost, has_pairs, has_soft_windows, has_time_windows, load_change,
     route_checks_needed, route_feasible, route_peak_load, RouteLimits,
 };
-use crate::models::{Customer, Vehicle};
+use crate::models::{Customer, SkillSet, Vehicle};
 
 /// Whether inserting `customer_id` at `pos` of `route` keeps every customer
 /// of the route on time. Always true when `windowed` is false.
@@ -91,6 +91,9 @@ pub fn cheapest_insertion(
     // What the instance says does not change from route to route: read it once, not per route.
     let soft = has_soft_windows(customers);
     let windowed = has_time_windows(customers) || has_pairs(customers);
+    let asked = customers
+        .iter()
+        .fold(SkillSet::NONE, |all, c| all.union(c.skills()));
     let mut best: Option<(usize, usize, f64)> = None;
     for (ri, route) in routes.iter().enumerate() {
         let limits = limits_of(ri);
@@ -101,7 +104,9 @@ pub fn cheapest_insertion(
             &limits,
             InstanceKind {
                 soft,
-                constrained: windowed || !limits.is_unlimited(),
+                constrained: windowed
+                    || !limits.is_unlimited()
+                    || limits.skills.is_some_and(|has| !has.covers(asked)),
             },
             customer_id,
             distances,

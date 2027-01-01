@@ -192,4 +192,27 @@ try {
 ok(ghost && ghost.code === 'invalid_option' && ghost.parameter === 'customers[0].delivery',
   'a delivery that is none: ' + (ghost ? ghost.code + ' ' + ghost.parameter : 'accepted'))
 
+// Skills: customers side by side go on different routes when different vehicles can serve them,
+// one nobody can serve is unassigned, and the plan check names what a vehicle lacks.
+for (const method of ['nn', 'savings', 'ga', 'alns']) {
+  const problem = {
+    depots: [depot], method, config: base(method),
+    customers: [
+      { id: 1, x: 10, y: 0, skills: ['gas'] }, { id: 2, x: 11, y: 0, skills: ['lift'] },
+      { id: 3, x: -10, y: 0, skills: ['gas'] }, { id: 4, x: -11, y: 0, skills: ['lift'] },
+      { id: 5, x: 5, y: 0, skills: ['gas', 'lift'] },
+    ],
+    vehicles: [{ count: 1, skills: ['gas'] }, { count: 1, skills: ['lift'] }],
+  }
+  const out = m.solve_vrp(problem)
+  const byVehicle = [0, 1].map((v) => out.routes.filter((_, i) => out.route_vehicles[i] === v).flat().sort())
+  ok(JSON.stringify(byVehicle) === '[[1,3],[2,4]]', method + ': skills ' + JSON.stringify(byVehicle))
+  ok(JSON.stringify(out.unassigned) === '[5]', method + ': nobody can do 5 ' + JSON.stringify(out.unassigned))
+  const wrong = m.check_vrp_solution(problem, { routes: [[1, 2]], route_vehicles: [0], unassigned: [3, 4, 5] })
+  ok(wrong.violations.length === 1 && wrong.violations[0].code === 'skill_missing' &&
+    wrong.violations[0].customer === 2 && wrong.violations[0].vehicle === 0 &&
+    JSON.stringify(wrong.violations[0].skills) === '["lift"]',
+    method + ': the wrong vehicle ' + JSON.stringify(wrong.violations))
+}
+
 console.log(`behaviour gate: ok (${checks} checks)`)

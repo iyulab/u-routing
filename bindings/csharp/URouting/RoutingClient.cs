@@ -162,6 +162,7 @@ public sealed class RoutingClient : IDisposable
                 customer["lateness_penalty"] = Num($"{at}.lateness_penalty", penalty);
             if (c.Delivery is { } delivery)
                 customer["delivery"] = delivery;
+            Put(customer, "skills", c.Skills);
             customers.Add((JsonNode)customer);
         }
 
@@ -185,6 +186,7 @@ public sealed class RoutingClient : IDisposable
                     ["latest"] = Num($"{at}.break.latest", rest.Latest),
                     ["duration"] = Num($"{at}.break.duration", rest.Duration),
                 };
+            Put(vehicle, "skills", v.Skills);
             vehicles.Add((JsonNode)vehicle);
         }
 
@@ -247,6 +249,12 @@ public sealed class RoutingClient : IDisposable
     {
         if (value is { } v)
             o[key] = Num(parameter, v);
+    }
+
+    private static void Put(JsonObject o, string key, IReadOnlyList<string>? names)
+    {
+        if (names is not null)
+            o[key] = new JsonArray([.. names.Select(name => (JsonNode?)name)]);
     }
 
     private static void Put(JsonObject o, string key, int? value)

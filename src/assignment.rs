@@ -9,7 +9,8 @@
 //! # Algorithm
 //!
 //! Route-to-vehicle assignment is a transportation problem: route `r` may take
-//! type `t` when the type carries its load and keeps its limits, at the type's
+//! type `t` when the type carries its load, has the skills its customers ask for and keeps its
+//! limits, at the type's
 //! `fixed_cost + cost_per_distance × distance`; type `t` can be taken at most
 //! `count` times. It is solved exactly as a rectangular assignment (the
 //! Hungarian method of Kuhn 1955 in the potentials form of Jonker & Volgenant
@@ -27,7 +28,7 @@
 //!   49-66.
 
 use crate::evaluation::RouteLimits;
-use crate::models::Vehicle;
+use crate::models::{SkillSet, Vehicle};
 
 /// A kind of vehicle in a fleet and how many of it there are.
 ///
@@ -66,10 +67,11 @@ impl VehicleType {
     }
 
     /// Whether `other` is the same kind of vehicle in everything a route can
-    /// tell apart: capacity, costs and limits.
+    /// tell apart: capacity, skills, costs and limits.
     pub(crate) fn same_kind_as(&self, other: &VehicleType) -> bool {
         let (a, b) = (&self.vehicle, &other.vehicle);
         a.capacity() == b.capacity()
+            && a.skills() == b.skills()
             && a.fixed_cost() == b.fixed_cost()
             && a.cost_per_distance() == b.cost_per_distance()
             && a.max_distance() == b.max_distance()
@@ -79,12 +81,13 @@ impl VehicleType {
     /// Whether one vehicle of this type can drive a route asking for `demand`.
     pub fn carries(&self, demand: &RouteDemand) -> bool {
         demand.load <= self.vehicle.capacity()
+            && self.vehicle.skills().covers(demand.skills)
             && RouteLimits::of(&self.vehicle).allow(demand.distance, demand.duration)
     }
 }
 
-/// What a route asks of its vehicle: the load it carries, the distance it
-/// travels and when it is back at the depot.
+/// What a route asks of its vehicle: the load it carries, the skills its customers ask for, the
+/// distance it travels and when it is back at the depot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RouteDemand {
     /// Total demand of the customers on the route.
@@ -96,6 +99,8 @@ pub struct RouteDemand {
     /// What the route's lateness at soft windows costs, in units of distance (0 when every
     /// window is hard). The route is priced at its distance plus this.
     pub lateness_cost: f64,
+    /// Every skill a customer on the route asks for.
+    pub skills: SkillSet,
 }
 
 impl RouteDemand {
@@ -267,6 +272,7 @@ mod tests {
             distance,
             duration: distance,
             lateness_cost: 0.0,
+            skills: SkillSet::NONE,
         }
     }
 
@@ -305,6 +311,27 @@ mod tests {
         );
         assert_eq!(cheapest_type(&types, &routes[0]), Some((1, 18.0)));
         assert_eq!(cheapest_type(&types, &demand(101, 1.0)), None);
+    }
+
+    #[test]
+    fn a_route_goes_to_a_type_with_its_skills_even_a_dearer_one() {
+        let (crane, cold) = (SkillSet::from_bits(1), SkillSet::from_bits(2));
+        let asks = |skills| RouteDemand {
+            skills,
+            ..demand(5, 10.0)
+        };
+        let types = [
+            VehicleType::new(truck(0, 10, 0.0, 1.0), None),
+            VehicleType::new(truck(1, 10, 50.0, 1.0).with_skills(crane), None),
+        ];
+        let routes = [asks(SkillSet::NONE), asks(crane), asks(crane.union(cold))];
+        assert_eq!(
+            assign_types(&routes, &[1, 1, 1], &types),
+            vec![Some(0), Some(1), None]
+        );
+        // The same in everything but its skills is another kind.
+        let plain = VehicleType::new(truck(2, 10, 50.0, 1.0), None);
+        assert!(!plain.same_kind_as(&types[1]));
     }
 
     #[test]

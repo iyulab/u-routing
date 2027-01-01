@@ -104,7 +104,7 @@ pub fn nearest_neighbor(
             // lets the route get back to the depot within the vehicle's limits.
             let mut best: Option<(usize, f64)> = None;
             for i in 1..n {
-                if visited[i] {
+                if visited[i] || !vehicle.can_serve(&customers[i]) {
                     continue;
                 }
                 let demand = load_change(customers, i);

@@ -12,7 +12,7 @@ TSP, CVRP, and VRPTW variants.
 
 - **Models** — Customer, Vehicle, Route, Solution, TimeWindow, RoutingProblem trait
 - **Distance** — Dense distance/travel-time matrix with nearest-neighbor lookup
-- **Evaluation** — Route feasibility checking (capacity, time windows, max distance/duration)
+- **Evaluation** — Route feasibility checking (capacity, skills, time windows, max distance/duration)
 - **Constructive heuristics** — Nearest Neighbor (O(n²)), Clarke-Wright Savings (O(n² log n))
 - **Pickups and deliveries** — pairs that ride one route, pickup first, within the capacity at every stop: construction, savings with pair relocation, an ALNS that places a pair as one unit, and a plan checker that names a split or reversed pair
 - **Time windows** — time-window Nearest Neighbor, Solomon (1987) I1 insertion, a time-window split for the GA, and every local-search move, savings merge and ALNS insertion gated on the windows
@@ -457,6 +457,40 @@ solve_vrp({ depots: [{ x: 0, y: 0 }], customers,
             method: "savings" });
 ```
 
+**Who may visit whom: `skills`.** `customers[].skills` names what a visit asks of its vehicle and
+`vehicles[].skills` what a kind of vehicle can do: a route is driven only by a vehicle that has every skill
+its customers ask for. The names are yours and are compared as written; a customer that names none goes with any
+vehicle. Every method keeps this as it keeps the capacity, and a customer no kind of vehicle has
+both the skills and the capacity for is reported in `unassigned`. `check_vrp_solution` reports a visit by
+the wrong vehicle as `skill_missing`, with the skills it lacks.
+
+```js
+import { solve_vrp } from '@iyulab/u-routing';
+
+// 1 and 2 stand side by side, and so do 3 and 4, but only one vehicle can do 1 and 3, the other 2 and 4.
+const { routes, route_vehicles } = solve_vrp({
+  depots: [{ x: 0, y: 0 }],
+  customers: [
+    { id: 1, x: 10, y: 0, skills: ['gas'] },
+    { id: 2, x: 11, y: 0, skills: ['lift'] },
+    { id: 3, x: -10, y: 0, skills: ['gas'] },
+    { id: 4, x: -11, y: 0, skills: ['lift'] },
+  ],
+  vehicles: [{ count: 1, skills: ['gas'] }, { count: 1, skills: ['lift'] }],
+  method: 'alns',
+});
+routes.forEach((route, i) => console.log(route_vehicles[i], [...route].sort()));
+// vehicle 0 visits 1 and 3, vehicle 1 visits 2 and 4
+```
+
+Where some kind lacks a skill that is asked for, `"savings"` and `"ga"` let the kinds plan in turn, each the
+customers still waiting that it may visit: `"savings"` tries each kind first and keeps the cheapest plan, `"ga"`
+lets the kind go first that is best by savings. A route of one kind is not
+improved against a route of another. `"alns"` goes on from such a plan with its search over the mixed fleet, where
+customers move between kinds as far as the skills allow, and gives the best plans. At most 128 different groups of
+kinds may be told apart by the skills (skills that the same kinds have count once); more is
+`parameter_out_of_range`, `parameter: "customers[].skills"`.
+
 **Several depots: `depots`, `vehicles[].depot`.** `depots` lists the depots (at least one) and
 a vehicle starts from, and returns to, the one its `depot` names -- an index into `depots`
 (default 0; out of range is `parameter_out_of_range` with `parameter: "depot"` and the vehicle's
@@ -764,6 +798,7 @@ request and plan name them):
 | `max_distance_exceeded` | `route`, `distance`, `max_distance` | The route is longer than its vehicle's `max_distance` |
 | `max_duration_exceeded` | `route`, `duration`, `max_duration` | The route returns later than its vehicle's `max_duration` |
 | `break_not_placeable` | `route` | The vehicle's `break` cannot be placed on the route: it is still out when the break is due and no stop lets it start by its `latest` without closing a hard time window behind it |
+| `skill_missing` | `route`, `customer`, `vehicle`, `skills` | The customer asks for `skills` that the route's vehicle does not have |
 | `pair_order` | `route`, `pickup`, `delivery` | The route visits the delivery before its pickup |
 | `pair_split` | `pickup`, `delivery` | The pickup and its delivery are not on one route: on two routes, or one is unassigned or on none |
 | `unknown_customer` | `route`, `customer` | The route visits an id no customer has |

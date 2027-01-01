@@ -19,20 +19,20 @@ use crate::alns::{fewer_routes, mixed_fleet, RoutingAlnsProblem, RoutingSolution
 use crate::assignment::{assign_types, RouteDemand, VehicleType};
 use crate::balance::{self, Balance, Quantity, RouteFigures};
 use crate::constructive::{
-    by_depot, clarke_wright_savings, nearest_neighbor, nearest_neighbor_tw, Share,
+    by_depot, clarke_wright_savings, nearest_neighbor, nearest_neighbor_tw, subproblem, Share,
 };
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{
     has_pairs, has_soft_windows, has_time_windows, route_checks_needed, route_eval, route_feasible,
     route_peak_load, RouteEvaluator, RouteLimits,
 };
-use crate::fleet::{cheapest_insertion, limit_routes};
+use crate::fleet::{cheapest_insertion, limit_routes, units_of};
 use crate::ga::RoutingGaProblem;
 use crate::ga::{split, split_tw};
 use crate::local_search::{
     cross_depot_improve, or_opt_improve_within, pair_relocate_improve, two_opt_improve_within,
 };
-use crate::models::{num_depots, Customer, TimeWindow, Vehicle};
+use crate::models::{num_depots, Customer, SkillSet, TimeWindow, Vehicle};
 use u_metaheur::alns::{AlnsConfig, AlnsProblem, AlnsRunner};
 use u_metaheur::ga::{GaConfig, GaRunner};
 use u_metaheur::Deadline;
@@ -535,6 +535,12 @@ pub(crate) struct InputCustomer {
     #[serde(default, deserialize_with = "optional_whole")]
     #[cfg_attr(feature = "wasm", tsify(optional, type = "number | null"))]
     delivery: Option<i128>,
+    /// What this visit asks of its vehicle, by name: only a kind of vehicle whose own `skills` hold
+    /// every one of these drives a route through it. A customer no kind of vehicle has the skills
+    /// (and the capacity) for is reported `unassigned`. Absent or empty: any vehicle will do.
+    #[serde(default)]
+    #[cfg_attr(feature = "wasm", tsify(optional))]
+    skills: Vec<String>,
 }
 
 impl InputCustomer {
@@ -609,6 +615,12 @@ pub(crate) struct InputVehicle {
     #[serde(default, rename = "break")]
     #[cfg_attr(feature = "wasm", tsify(optional, type = "InputBreak | null"))]
     rest: Option<InputBreak>,
+    /// What this kind of vehicle can do, by name: it visits the customers whose `skills` are all
+    /// among these, and those that ask for none. Names are compared as they are written. Absent or
+    /// empty: only the customers that ask for none.
+    #[serde(default)]
+    #[cfg_attr(feature = "wasm", tsify(optional))]
+    skills: Vec<String>,
 }
 
 /// The rest of a vehicle's driver ([`InputVehicle::rest`]).
@@ -1082,23 +1094,25 @@ pub(crate) fn solve(
             })
         })
         .transpose()?;
-    let fleet = build_vehicles(input_vehicles, depots.len())?;
+    let skills = read_skills(input_customers, input_vehicles)?;
+    let fleet = build_vehicles(input_vehicles, depots.len(), &skills.had)?;
     let vehicles: Vec<Vehicle> = fleet.iter().map(|t| t.vehicle().clone()).collect();
-    // The largest load any vehicle takes: a customer asking for more rides on
-    // no route at all, whatever the method -- reported unassigned up front
-    // rather than left for each method to notice (savings and ALNS opened a
-    // route per customer and never looked; GA's split folded the tour into one).
-    let largest_load = vehicles
-        .iter()
-        .map(Vehicle::capacity)
-        .max()
-        .expect("build_vehicles returns at least one vehicle");
+    // A customer asking for more than any vehicle takes, or for skills no such
+    // vehicle has, rides on no route at all, whatever the method -- reported
+    // unassigned up front rather than left for each method to notice (savings
+    // and ALNS opened a route per customer and never looked; GA's split folded
+    // the tour into one).
+    let some_vehicle_takes = |demand: i32, asked: SkillSet| {
+        vehicles
+            .iter()
+            .any(|v| demand <= v.capacity() && v.skills().covers(asked))
+    };
     let BuiltCustomers {
         customers,
         id_map,
         all_ids,
         positions,
-    } = build_customers(depots, input_customers, largest_load)?;
+    } = build_customers(depots, input_customers, &skills.asked, some_vehicle_takes)?;
     refuse_unsupported_pairs(method, &customers, &fleet)?;
     let dm = distance_matrix(
         &customers,
@@ -1233,17 +1247,39 @@ fn plan_one_depot(
     // plan can be, so each kind that can carry the largest customer gets a turn
     // and the best plan stands -- never worse than the best one kind alone. ALNS
     // goes on from there with a kind of its own for every route (`solve_mixed`).
-    let templates: Vec<usize> = if fleet.len() > 1 && method != Method::NearestNeighbor {
-        planning_kinds(fleet, customers)
-    } else {
-        vec![planning_vehicle(vehicles)]
-    };
+    //
+    // Where a customer asks for a skill that not every kind has, no one kind can plan them all:
+    // the kinds then plan in turn, each the customers left that it may visit, and the kind that
+    // gets a turn here is the one that plans first (see `plan_in_turn`).
+    let skilled = method != Method::NearestNeighbor
+        && !customers
+            .iter()
+            .all(|c| vehicles.iter().all(|v| v.can_serve(c)));
     let mixed = fleet.len() > 1 && method == Method::Alns;
+    // The search over the mixed fleet needs no more than a start, and a turn of every kind for
+    // every kind that could be first is many searches.
+    let planned_by = if skilled && mixed {
+        Method::Savings
+    } else {
+        method
+    };
+    let templates: Vec<usize> = match (skilled, method) {
+        (true, Method::Genetic) => vec![first_in_turn(customers, dm, fleet, vehicles)],
+        (true, _) => distinct_kinds(fleet),
+        (false, m) if fleet.len() > 1 && m != Method::NearestNeighbor => {
+            planning_kinds(fleet, customers)
+        }
+        _ => vec![planning_vehicle(vehicles)],
+    };
     let whole = config;
     let deadline = Deadline::start(time_limit(method, whole)?);
     // A time limit is the run's whole, shared among the plans it makes. Those that only
     // start the search over the mixed fleet get a tenth of it together.
-    let parts = templates.len() * if mixed { MIXED_START_PARTS } else { 1 };
+    let parts = match (skilled, mixed) {
+        (true, true) => 1,
+        (true, false) => fleet.len(),
+        (false, _) => templates.len() * if mixed { MIXED_START_PARTS } else { 1 },
+    };
     let shared = (parts > 1).then(|| config.with_time_share(parts)).flatten();
     let config = shared.as_ref().unwrap_or(config);
     let mut chosen: Option<(Plan, usize, f64)> = None;
@@ -1252,7 +1288,7 @@ fn plan_one_depot(
     // so its plan must not cost more. They plan the problem as given and with every window
     // hard, and the cheaper plan (priced with the soft windows) stands, as with the planning kinds.
     let hardened: Option<Vec<Customer>> = (has_soft_windows(customers)
-        && matches!(method, Method::NearestNeighbor | Method::Savings))
+        && matches!(planned_by, Method::NearestNeighbor | Method::Savings))
     .then(|| {
         customers
             .iter()
@@ -1312,11 +1348,16 @@ fn plan_one_depot(
         }
     };
     for (planner, set) in attempts {
-        let plan = match method {
-            Method::NearestNeighbor => solve_nn(set, dm, fleet),
-            Method::Savings => solve_savings(set, dm, &vehicles[planner], planner),
-            Method::Genetic => solve_ga(set, dm, &vehicles[planner], planner, config)?,
-            Method::Alns => solve_alns(set, dm, &vehicles[planner], planner, config)?,
+        let with_kind = |set: &[Customer], dm: &DistanceMatrix, kind: usize| match planned_by {
+            Method::NearestNeighbor => Ok(solve_nn(set, dm, fleet)),
+            Method::Savings => Ok(solve_savings(set, dm, &vehicles[kind], kind)),
+            Method::Genetic => solve_ga(set, dm, &vehicles[kind], kind, config),
+            Method::Alns => solve_alns(set, dm, &vehicles[kind], kind, config),
+        };
+        let plan = if skilled {
+            plan_in_turn(planner, set, dm, fleet, vehicles, method, with_kind)?
+        } else {
+            with_kind(set, dm, planner)?
         };
         // A fixed fleet is kept by every method alike: `"nn"` cannot exceed its
         // vehicle list, but it can exceed a smaller `max_vehicles`.
@@ -1365,8 +1406,9 @@ fn plan_one_depot(
         };
         consider(plan, &mut chosen);
     }
-    if mixed {
-        let (start, _, _) = chosen.as_ref().expect("at least one plan is made");
+    let (start, _, _) = chosen.as_ref().expect("at least one plan is made");
+    // No route at all: no vehicle can serve anyone.
+    if mixed && !(skilled && start.routes.is_empty()) {
         let most = max_vehicles.unwrap_or(usize::MAX);
         let plan = solve_mixed(start, customers, dm, fleet, most, whole, &deadline)?;
         let stop_reason = plan.stop_reason;
@@ -1485,7 +1527,17 @@ fn plan_by_depots(
         )
         .0;
     }
-    let stop_reason = if stops.contains(&StopReason::Cancelled) {
+    Ok(Plan {
+        routes,
+        vehicles: kinds,
+        method: planning.method,
+        stop_reason: why_all_stopped(&stops),
+    })
+}
+
+/// Why a plan put together from several stopped where it did.
+fn why_all_stopped(stops: &[StopReason]) -> StopReason {
+    if stops.contains(&StopReason::Cancelled) {
         StopReason::Cancelled
     } else if stops.contains(&StopReason::TimeLimit) {
         StopReason::TimeLimit
@@ -1495,13 +1547,131 @@ fn plan_by_depots(
             .copied()
             .find(|s| *s != StopReason::Completed)
             .unwrap_or(StopReason::Completed)
+    }
+}
+
+/// Plans customers that ask for skills not every kind of vehicle has: the kinds take turns, `first`
+/// before the others, and each plans with `with_kind` the customers still waiting that it may
+/// visit, on no more routes than it has vehicles. The others take their turn in the order of how
+/// many customers only they may visit, the most first. A customer still waiting after the last
+/// turn -- the kinds that may visit it have no vehicle left -- is given a route of its own, for
+/// the assignment to the fleet to place where it can.
+fn plan_in_turn(
+    first: usize,
+    customers: &[Customer],
+    dm: &DistanceMatrix,
+    fleet: &[VehicleType],
+    vehicles: &[Vehicle],
+    method: Method,
+    with_kind: impl Fn(&[Customer], &DistanceMatrix, usize) -> Result<Plan, ServiceError>,
+) -> Result<Plan, ServiceError> {
+    // A pickup is taken with its delivery, by a kind that may visit both.
+    let may_visit = |kind: usize, c: usize| {
+        let (v, customer) = (&vehicles[kind], &customers[c]);
+        let partner = customer.delivery_index().or(customer.pickup_index());
+        let load = customer
+            .pickup_index()
+            .map_or(customer.demand(), |p| customers[p].demand());
+        v.can_serve(customer)
+            && partner.is_none_or(|p| v.can_serve(&customers[p]))
+            && load <= v.capacity()
     };
+    let mut alone = vec![0usize; fleet.len()];
+    for c in 1..customers.len() {
+        let mut able = (0..fleet.len()).filter(|&k| may_visit(k, c));
+        if let (Some(only), None) = (able.next(), able.next()) {
+            alone[only] += 1;
+        }
+    }
+    let mut turns: Vec<usize> = (0..fleet.len()).collect();
+    turns.sort_by_key(|&k| (k != first, std::cmp::Reverse(alone[k]), k));
+
+    let mut waiting: Vec<usize> = (1..customers.len()).collect();
+    let (mut routes, mut kinds, mut stops) = (Vec::new(), Vec::new(), Vec::new());
+    for kind in turns {
+        let mut rows = vec![0];
+        rows.extend(waiting.iter().copied().filter(|&c| may_visit(kind, c)));
+        if rows.len() == 1 {
+            continue;
+        }
+        let (table, sub_dm) = subproblem(customers, dm, &rows);
+        let plan = with_kind(&table, &sub_dm, kind)?;
+        stops.push(plan.stop_reason);
+        let mut made: Vec<Vec<usize>> = plan
+            .routes
+            .into_iter()
+            .map(|route| route.into_iter().map(|c| rows[c]).collect())
+            .collect();
+        // A fleet of one kind is kept to its count by the caller, with the routes the plan may use.
+        if let Some(count) = fleet[kind].count().filter(|_| fleet.len() > 1) {
+            let same = vec![kind; made.len()];
+            made = limit_routes(made, same, vehicles, count, dm, customers).routes;
+        }
+        let mut served = vec![false; customers.len()];
+        for &c in made.iter().flatten() {
+            served[c] = true;
+        }
+        waiting.retain(|&c| !served[c]);
+        kinds.extend(std::iter::repeat_n(kind, made.len()));
+        routes.extend(made);
+    }
+    if fleet.len() > 1 {
+        for unit in units_of(&waiting, customers) {
+            let route: Vec<usize> = unit.customers().collect();
+            let able = (0..fleet.len()).find(|&k| {
+                may_visit(k, route[0])
+                    && route_feasible(&route, 0, dm, customers, &RouteLimits::of(&vehicles[k]))
+            });
+            if let Some(kind) = able {
+                routes.push(route);
+                kinds.push(kind);
+            }
+        }
+    }
     Ok(Plan {
         routes,
         vehicles: kinds,
-        method: planning.method,
-        stop_reason,
+        method,
+        stop_reason: why_all_stopped(&stops),
     })
+}
+
+/// The kind to plan first in turn: the one whose turn first gives the best plan by savings, where
+/// trying every kind with the method itself would be a search for each.
+fn first_in_turn(
+    customers: &[Customer],
+    dm: &DistanceMatrix,
+    fleet: &[VehicleType],
+    vehicles: &[Vehicle],
+) -> usize {
+    let mut best: Option<(usize, usize, f64)> = None;
+    for first in distinct_kinds(fleet) {
+        let savings = |set: &[Customer], dm: &DistanceMatrix, kind: usize| {
+            Ok(solve_savings(set, dm, &vehicles[kind], kind))
+        };
+        let planned = plan_in_turn(
+            first,
+            customers,
+            dm,
+            fleet,
+            vehicles,
+            Method::Savings,
+            savings,
+        );
+        let Ok(plan) = planned else { continue };
+        let plan = assign_fleet(plan, fleet, customers, dm);
+        let served: usize = plan.routes.iter().map(Vec::len).sum();
+        let cost: f64 = plan
+            .routes
+            .iter()
+            .zip(&plan.vehicles)
+            .map(|(r, &v)| vehicles[v].route_cost(priced_distance(r, dm, customers)))
+            .sum();
+        if best.is_none_or(|(_, s, c)| served > s || (served == s && cost < c)) {
+            best = Some((first, served, cost));
+        }
+    }
+    best.map_or(0, |(first, _, _)| first)
 }
 
 /// Most times the plan of several depots is improved and ordered again: each
@@ -1645,6 +1815,13 @@ pub(crate) enum PlanViolation {
     /// The vehicle's `break` cannot be placed on the route: the vehicle is still out when the break
     /// is due and no stop lets it start by its `latest` without closing a hard time window behind it.
     BreakNotPlaceable { route: usize },
+    /// The route visits `customer`, which asks for `skills` the route's `vehicle` does not have.
+    SkillMissing {
+        route: usize,
+        customer: i64,
+        vehicle: i64,
+        skills: Vec<String>,
+    },
     /// The route visits `delivery` before its `pickup`.
     PairOrder {
         route: usize,
@@ -1714,6 +1891,12 @@ impl PlanViolation {
                 max_duration: 0.0,
             },
             Self::BreakNotPlaceable { route: 0 },
+            Self::SkillMissing {
+                route: 0,
+                customer: 0,
+                vehicle: 0,
+                skills: vec![],
+            },
             Self::PairOrder {
                 route: 0,
                 pickup: 0,
@@ -1806,12 +1989,13 @@ pub(crate) fn check(
         .max_vehicles
         .map(|n| whole_in::<usize>("config.max_vehicles", n, 1, usize::MAX as i128))
         .transpose()?;
+    let skills = read_skills(input_customers, input_vehicles)?;
     let BuiltCustomers {
         customers,
         id_map,
         positions,
         ..
-    } = build_customers(depots, input_customers, i32::MAX)?;
+    } = build_customers(depots, input_customers, &skills.asked, |_, _| true)?;
     let dm = distance_matrix(
         &customers,
         &positions,
@@ -1819,7 +2003,7 @@ pub(crate) fn check(
         durations,
         input_customers.len(),
     )?;
-    let fleet_types = build_vehicles(input_vehicles, depots.len())?;
+    let fleet_types = build_vehicles(input_vehicles, depots.len(), &skills.had)?;
     refuse_unsupported_pairs(method, &customers, &fleet_types)?;
     let vehicles: Vec<Vehicle> = fleet_types.iter().map(|t| t.vehicle().clone()).collect();
     let counts: Vec<Option<usize>> = fleet_types.iter().map(VehicleType::count).collect();
@@ -1991,6 +2175,27 @@ pub(crate) fn check(
                 },
                 ViolationType::BreakNotPlaceable { route_index } => {
                     PlanViolation::BreakNotPlaceable { route: route_index }
+                }
+                ViolationType::SkillMissing {
+                    route_index,
+                    customer_id,
+                    vehicle_id,
+                } => {
+                    let has = input_vehicles
+                        .get(vehicle_id)
+                        .map_or(&[][..], |v| &v.skills[..]);
+                    let mut skills: Vec<String> = Vec::new();
+                    for name in &input_customers[positions[customer_id - depots.len()]].skills {
+                        if !has.contains(name) && !skills.contains(name) {
+                            skills.push(name.clone());
+                        }
+                    }
+                    PlanViolation::SkillMissing {
+                        route: route_index,
+                        customer: caller(customer_id),
+                        vehicle: vehicle_given(route_index),
+                        skills,
+                    }
                 }
                 ViolationType::PairOrder {
                     route_index,
@@ -2202,6 +2407,10 @@ fn pair_deliveries(
 /// Builds the internal customer list and ID mapping from input, leaving out
 /// (but still validating) every customer asking for more than `largest_load`.
 ///
+/// `asked` are the skills of each customer ([`read_skills`]); a customer for
+/// whose demand and skills `some_vehicle_takes` is false is left out of the
+/// table, with its pair partner.
+///
 /// A time window the model cannot represent is an error. It used to be
 /// dropped, which solved the problem without the constraint the caller had
 /// asked for and reported that as success.
@@ -2212,7 +2421,8 @@ fn pair_deliveries(
 fn build_customers(
     depots: &[(f64, f64)],
     input_customers: &[InputCustomer],
-    largest_load: i32,
+    asked: &[SkillSet],
+    some_vehicle_takes: impl Fn(i32, SkillSet) -> bool,
 ) -> Result<BuiltCustomers, ServiceError> {
     let mut customers: Vec<Customer> = Vec::with_capacity(input_customers.len() + depots.len());
     for (k, &(x, y)) in depots.iter().enumerate() {
@@ -2255,7 +2465,8 @@ fn build_customers(
         })?;
         all_ids.push(id);
         // Numbered when it is placed in the table, below.
-        let mut c = Customer::new(0, ic.x, ic.y, demand, ic.service_time);
+        let mut c =
+            Customer::new(0, ic.x, ic.y, demand, ic.service_time).with_skills(asked[position]);
         if let Some([ready, due]) = ic.time_window {
             let tw = TimeWindow::new(ready, due).ok_or_else(|| {
                 ServiceError::new(
@@ -2301,12 +2512,17 @@ fn build_customers(
 
     let deliveries = pair_deliveries(&read, &first_at)?;
 
-    // A customer asking for more than the largest vehicle takes is left out, and so is the
-    // customer it is paired with: a pickup too big for every vehicle takes its delivery along (a
-    // delivery asks for nothing, so it is never left out on its own account).
-    let mut seen: Vec<bool> = read.iter().map(|r| r.demand <= largest_load).collect();
+    // A customer no vehicle takes is left out. A pair is judged whole: one vehicle has to take the
+    // pickup's load and have the skills of both ends.
+    let mut seen: Vec<bool> = read
+        .iter()
+        .zip(asked)
+        .map(|(r, &skills)| some_vehicle_takes(r.demand, skills))
+        .collect();
     for (pickup, delivery) in deliveries.iter().enumerate() {
         if let Some(delivery) = *delivery {
+            let both = asked[pickup].union(asked[delivery]);
+            seen[pickup] = some_vehicle_takes(read[pickup].demand, both);
             seen[delivery] = seen[pickup];
         }
     }
@@ -2773,12 +2989,84 @@ fn whole_units(
     Ok(value as i32)
 }
 
+/// The skills of a request as sets the model compares.
+struct Skills {
+    /// What each customer asks for, by position in the request.
+    asked: Vec<SkillSet>,
+    /// What each kind of vehicle has.
+    had: Vec<SkillSet>,
+}
+
+/// Numbers the skills the customers ask for. Only which kinds have a skill matters to a plan, so
+/// skills the same kinds have share a number, and one that every kind has gets none: a problem
+/// in which the skills decide nothing is the problem without them.
+///
+/// # Errors
+/// More than 128 numbers are needed (it takes at least eight kinds of vehicle).
+fn read_skills(
+    customers: &[InputCustomer],
+    vehicles: &[InputVehicle],
+) -> Result<Skills, ServiceError> {
+    use std::collections::{HashMap, HashSet};
+    let has: Vec<HashSet<&str>> = vehicles
+        .iter()
+        .map(|v| v.skills.iter().map(String::as_str).collect())
+        .collect();
+    let mut had = vec![SkillSet::NONE; vehicles.len()];
+    let mut set_of: HashMap<&str, SkillSet> = HashMap::new();
+    let mut set_held_by: HashMap<Vec<usize>, SkillSet> = HashMap::new();
+    for name in customers.iter().flat_map(|c| &c.skills) {
+        if set_of.contains_key(name.as_str()) {
+            continue;
+        }
+        let holders: Vec<usize> = (0..vehicles.len())
+            .filter(|&k| has[k].contains(name.as_str()))
+            .collect();
+        let everyone = !vehicles.is_empty() && holders.len() == vehicles.len();
+        let number = set_held_by.len();
+        let set = if everyone {
+            SkillSet::NONE
+        } else {
+            *set_held_by.entry(holders.clone()).or_insert_with(|| {
+                let set = SkillSet::from_bits(1u128.checked_shl(number as u32).unwrap_or(0));
+                for k in holders {
+                    had[k] = had[k].union(set);
+                }
+                set
+            })
+        };
+        set_of.insert(name, set);
+    }
+    let needed = set_held_by.len();
+    if needed > 128 {
+        let mut fields = json!({ "parameter": "customers[].skills", "got": needed });
+        Bounds::of(..=128.0).insert_into(&mut fields);
+        return Err(ServiceError::new(
+            Code::ParameterOutOfRange,
+            format!(
+                "the skills the customers ask for divide the kinds of vehicle in {needed} different ways; at most 128 are told apart"
+            ),
+            fields,
+        ));
+    }
+    let asked = customers
+        .iter()
+        .map(|c| {
+            c.skills
+                .iter()
+                .fold(SkillSet::NONE, |all, s| all.union(set_of[s.as_str()]))
+        })
+        .collect();
+    Ok(Skills { asked, had })
+}
+
 /// Builds the fleet from input: its kinds of vehicle in the order given, each
 /// with its count and its depot. No `vehicles` is one kind of unlimited
 /// capacity at every depot.
 fn build_vehicles(
     input_vehicles: &[InputVehicle],
     depots: usize,
+    had: &[SkillSet],
 ) -> Result<Vec<VehicleType>, ServiceError> {
     if input_vehicles.is_empty() {
         // One kind of unlimited capacity and number at every depot.
@@ -2793,7 +3081,7 @@ fn build_vehicles(
             let capacity = whole_units(v.capacity, "capacity", i, None, || {
                 format!("vehicle {i}: capacity")
             })?;
-            let mut vehicle = Vehicle::new(i, capacity);
+            let mut vehicle = Vehicle::new(i, capacity).with_skills(had[i]);
             for (parameter, value) in [
                 ("max_distance", v.max_distance),
                 ("max_duration", v.max_duration),
@@ -2952,6 +3240,13 @@ fn planning_vehicle(vehicles: &[Vehicle]) -> usize {
     best
 }
 
+/// Each kind of a fleet that no earlier one is the same as.
+fn distinct_kinds(fleet: &[VehicleType]) -> Vec<usize> {
+    (0..fleet.len())
+        .filter(|&k| !fleet[..k].iter().any(|t| t.same_kind_as(&fleet[k])))
+        .collect()
+}
+
 /// The kinds a fleet of several is planned with: each distinct kind that can
 /// carry the largest customer, the one that carries the most first.
 fn planning_kinds(fleet: &[VehicleType], customers: &[Customer]) -> Vec<usize> {
@@ -2977,8 +3272,8 @@ fn planning_kinds(fleet: &[VehicleType], customers: &[Customer]) -> Vec<usize> {
 }
 
 /// Cuts `route`, in its order, into pieces that `vehicle` carries: each piece
-/// takes customers until the next would overload it or break the vehicle's
-/// limits and time windows. A piece of one customer may still be more than the
+/// takes customers until the next would overload it, ask for a skill it has not
+/// or break its limits and time windows. A piece of one customer may still be more than the
 /// vehicle can do; the assignment that follows is what decides.
 fn split_route(
     route: &[usize],
@@ -3031,6 +3326,9 @@ fn assign_fleet(
             distance: route_distance(route, dm),
             duration: built.total_duration(),
             lateness_cost: built.lateness_cost(),
+            skills: route
+                .iter()
+                .fold(SkillSet::NONE, |all, &c| all.union(customers[c].skills())),
         }
     };
     let assign = |routes: &[Vec<usize>]| -> Vec<Option<usize>> {
@@ -3050,15 +3348,24 @@ fn assign_fleet(
         for kind in given.iter().flatten() {
             used[*kind] += 1;
         }
-        let mut cutter: Option<usize> = None;
+        // The kind that may visit most of the customers waiting (every kind, without skills),
+        // then the one that carries the most.
+        let mut cutter: Option<(usize, (usize, i32))> = None;
         for (k, t) in fleet.iter().enumerate() {
-            let free = t.count().is_none_or(|c| used[k] < c);
-            if free && cutter.is_none_or(|b| t.vehicle().capacity() > fleet[b].vehicle().capacity())
-            {
-                cutter = Some(k);
+            if t.count().is_some_and(|c| used[k] >= c) {
+                continue;
+            }
+            let waiting = routes.iter().zip(&given).filter(|(_, slot)| slot.is_none());
+            let may_visit = waiting
+                .flat_map(|(route, _)| route)
+                .filter(|&&c| t.vehicle().can_serve(&customers[c]))
+                .count();
+            let worth = (may_visit, t.vehicle().capacity());
+            if cutter.is_none_or(|(_, best)| worth > best) {
+                cutter = Some((k, worth));
             }
         }
-        let Some(cutter) = cutter else { break };
+        let Some((cutter, _)) = cutter else { break };
         let mut cut = false;
         let mut next: Vec<Vec<usize>> = Vec::with_capacity(routes.len());
         for (route, slot) in routes.into_iter().zip(&given) {
@@ -3089,8 +3396,14 @@ fn assign_fleet(
                 None => pool.extend(route),
             }
         }
-        // The largest demands first: they have the fewest places to go.
-        pool.sort_by_key(|&c| (std::cmp::Reverse(customers[c].demand()), c));
+        // Those the fewest kinds may visit first, then the largest demands: they have the fewest
+        // places to go.
+        pool.sort_by_key(|&c| {
+            let kinds = fleet
+                .iter()
+                .filter(|t| t.vehicle().can_serve(&customers[c]));
+            (kinds.count(), std::cmp::Reverse(customers[c].demand()), c)
+        });
         for c in pool {
             let placed = cheapest_insertion(
                 &kept,
@@ -3163,8 +3476,8 @@ fn pack_fleet(
     ))
 }
 
-/// Loads the vehicles before routing them: the customers, the largest demand
-/// first, each go to the vehicle with the least room left that still takes
+/// Loads the vehicles before routing them: the customers -- those the fewest
+/// vehicles have the skills for first, then the largest demand -- each go to the vehicle with the least room left that still takes
 /// them (best-fit decreasing; Johnson 1973), at the cheapest place on its
 /// route that keeps the vehicle's limits and every time window. `kinds` names
 /// the kind of each vehicle there is; the routes that carry someone come back
@@ -3188,7 +3501,12 @@ fn pack_vehicles<'a>(
 ) -> (Vec<Vec<usize>>, Vec<usize>) {
     let mut routes: Vec<Vec<usize>> = vec![Vec::new(); kinds.len()];
     let mut order: Vec<usize> = everyone.to_vec();
-    order.sort_by_key(|&c| (std::cmp::Reverse(customers[c].demand()), c));
+    order.sort_by_cached_key(|&c| {
+        let able = kinds
+            .iter()
+            .filter(|&&k| vehicle_of(k).can_serve(&customers[c]));
+        (able.count(), std::cmp::Reverse(customers[c].demand()), c)
+    });
     for c in order {
         let demand = customers[c].demand();
         // The vehicles that have room, the fullest first; equal room resolves
@@ -3630,7 +3948,7 @@ mod tests {
     /// has one), and the fields listed are the ones it serializes.
     #[test]
     fn the_code_catalog_covers_every_violation() {
-        let mut seen = [false; 18];
+        let mut seen = [false; 19];
         for v in PlanViolation::examples() {
             let i = match v {
                 PlanViolation::CapacityExceeded { .. } => 0,
@@ -3651,6 +3969,7 @@ mod tests {
                 PlanViolation::BreakNotPlaceable { .. } => 15,
                 PlanViolation::PairOrder { .. } => 16,
                 PlanViolation::PairSplit { .. } => 17,
+                PlanViolation::SkillMissing { .. } => 18,
             };
             assert!(!seen[i], "two examples of variant {i}");
             seen[i] = true;
@@ -4136,7 +4455,8 @@ mod tests {
                 "cost_per_distance",
             ),
         ] {
-            let err = build_vehicles(&[vehicle(json)], 1).expect_err("out of range");
+            let err =
+                build_vehicles(&[vehicle(json)], 1, &[SkillSet::NONE]).expect_err("out of range");
             assert_eq!(err.code(), "parameter_out_of_range");
             assert_eq!(err.fields["parameter"], parameter);
         }
@@ -4414,9 +4734,14 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             vec![vehicle(v.clone()), vehicle(v)]
         };
-        let internal = build_customers(&[(0.0, 0.0)], &customers, i32::MAX)
-            .expect("valid")
-            .customers;
+        let internal = build_customers(
+            &[(0.0, 0.0)],
+            &customers,
+            &vec![SkillSet::NONE; customers.len()],
+            |_, _| true,
+        )
+        .expect("valid")
+        .customers;
         let dm = DistanceMatrix::from_customers(&internal);
         for (limit, fleet) in [
             (
@@ -5241,9 +5566,14 @@ mod tests {
             )
             .expect(method);
             assert!(out.num_vehicles <= 2, "{method}");
-            let internal = build_customers(&[(0.0, 0.0)], &customers, i32::MAX)
-                .expect("valid")
-                .customers;
+            let internal = build_customers(
+                &[(0.0, 0.0)],
+                &customers,
+                &vec![SkillSet::NONE; customers.len()],
+                |_, _| true,
+            )
+            .expect("valid")
+            .customers;
             let dm = DistanceMatrix::from_customers(&internal);
             for route in &out.routes {
                 // ids are 1..=6 and equal the internal indices here
@@ -5789,9 +6119,14 @@ mod tests {
             "capacity": 1000.0,
             "break": { "earliest": 5.0, "latest": 15.0, "duration": 30.0 }
         }))];
-        let internal = build_customers(&[(0.0, 0.0)], &customers, i32::MAX)
-            .expect("valid")
-            .customers;
+        let internal = build_customers(
+            &[(0.0, 0.0)],
+            &customers,
+            &vec![SkillSet::NONE; customers.len()],
+            |_, _| true,
+        )
+        .expect("valid")
+        .customers;
         let dm = DistanceMatrix::from_customers(&internal);
         // Built from the numbers, not from the code under test.
         let oracle =
@@ -8462,7 +8797,13 @@ mod pair_tests {
             let (capacity, depots) = (6 + rng.below(4), [(50.0, 50.0)]);
             let vehicles = fleet(json!([{ "capacity": capacity }]));
             let out = solve_pairs(&depots, &customers, &vehicles, "savings").expect("savings");
-            let built = build_customers(&depots, &customers, i32::MAX).expect("customers");
+            let built = build_customers(
+                &depots,
+                &customers,
+                &vec![SkillSet::NONE; customers.len()],
+                |_, _| true,
+            )
+            .expect("customers");
             let dm = DistanceMatrix::from_customers(&built.customers);
             let vehicle = Vehicle::new(0, capacity as i32);
             let merged = clarke_wright_savings(&built.customers, &dm, &vehicle).total_distance();
@@ -8722,5 +9063,439 @@ mod pair_tests {
             "{:?}",
             out.violations
         );
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// A tiny seeded source of numbers.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+
+        /// Each of `names` with a chance of one in `n`.
+        fn some_of(&mut self, names: &[&str], n: u64) -> Vec<String> {
+            let mut kept = names.to_vec();
+            kept.retain(|_| self.below(n) == 0);
+            kept.into_iter().map(String::from).collect()
+        }
+    }
+
+    const METHODS: [&str; 4] = ["nn", "savings", "ga", "alns"];
+
+    struct Request {
+        depots: Vec<(f64, f64)>,
+        customers: Vec<InputCustomer>,
+        vehicles: Vec<InputVehicle>,
+    }
+
+    impl Request {
+        fn new(depots: &[(f64, f64)], customers: Value, vehicles: Value) -> Self {
+            Self {
+                depots: depots.to_vec(),
+                customers: serde_json::from_value(customers).expect("customers"),
+                vehicles: serde_json::from_value(vehicles).expect("vehicles"),
+            }
+        }
+
+        fn problem(&self) -> ProblemInput<'_> {
+            ProblemInput {
+                depots: &self.depots,
+                customers: &self.customers,
+                vehicles: &self.vehicles,
+                distances: None,
+                durations: None,
+            }
+        }
+
+        fn solve(&self, method: &str, extra: Value) -> VrpOutput {
+            let config = settings(method, extra);
+            solve(&self.problem(), method, &config).expect("a plan")
+        }
+
+        fn check(&self, method: &str, extra: Value, solution: Value) -> CheckOutput {
+            let config = settings(method, extra);
+            let solution = serde_json::from_value(solution).expect("a solution");
+            check(&self.problem(), method, &config, &solution).expect("a verdict")
+        }
+
+        /// The plan keeps every rule by the checker, and the skills by their names alone.
+        fn assert_kept(&self, method: &str, extra: Value, out: &VrpOutput, what: &str) {
+            let verdict = self.check(
+                method,
+                extra,
+                json!({
+                    "routes": out.routes, "route_vehicles": out.route_vehicles,
+                    "unassigned": out.unassigned, "total_cost": out.total_cost,
+                }),
+            );
+            assert!(verdict.feasible, "{what}: {:?}", verdict.violations);
+            for (route, &v) in out.routes.iter().zip(&out.route_vehicles) {
+                for &id in route {
+                    assert!(self.can(v, id as i128), "{what}: vehicle {v} at {id}");
+                }
+            }
+        }
+
+        fn can(&self, vehicle: usize, id: i128) -> bool {
+            let customer = self.customers.iter().find(|c| c.id == id).expect("known");
+            let has = &self.vehicles[vehicle].skills;
+            customer.skills.iter().all(|s| has.contains(s))
+        }
+    }
+
+    fn settings(method: &str, extra: Value) -> InputConfig {
+        let mut config = match method {
+            "ga" => json!({ "seed": 3, "population_size": 12, "max_generations": 8 }),
+            "alns" => json!({ "seed": 3, "max_iterations": 60 }),
+            _ => json!({}),
+        };
+        for (key, value) in extra.as_object().expect("an object") {
+            config[key] = value.clone();
+        }
+        serde_json::from_value(config).expect("settings")
+    }
+
+    /// Customers 1 and 3 ask for what one vehicle can do and 2 and 4 for what the other can,
+    /// though by distance 1 belongs with 2 and 3 with 4.
+    #[test]
+    fn two_vehicles_each_visit_the_customers_they_have_the_skill_for() {
+        let request = Request::new(
+            &[(0.0, 0.0)],
+            json!([
+                { "id": 1, "x": 10, "y": 0, "skills": ["a"] },
+                { "id": 2, "x": 11, "y": 0, "skills": ["b"] },
+                { "id": 3, "x": -10, "y": 0, "skills": ["a"] },
+                { "id": 4, "x": -11, "y": 0, "skills": ["b"] },
+            ]),
+            json!([{ "count": 1, "skills": ["a"] }, { "count": 1, "skills": ["b"] }]),
+        );
+        for method in METHODS {
+            let out = request.solve(method, json!({}));
+            request.assert_kept(method, json!({}), &out, method);
+            assert!(out.unassigned.is_empty(), "{method}");
+            let mut routes: Vec<(usize, Vec<usize>)> = out
+                .route_vehicles
+                .iter()
+                .zip(&out.routes)
+                .map(|(&v, r)| {
+                    let mut r = r.clone();
+                    r.sort_unstable();
+                    (v, r)
+                })
+                .collect();
+            routes.sort_unstable();
+            assert_eq!(routes, [(0, vec![1, 3]), (1, vec![2, 4])], "{method}");
+        }
+    }
+
+    /// Random fleets with counts, limits, hard and soft windows, several depots and a bound on the
+    /// routes: no method sends a vehicle where it has not the skills, a customer nobody can serve
+    /// is unassigned, and with vehicles to spare nobody else is.
+    #[test]
+    fn no_method_sends_a_vehicle_without_the_skills() {
+        let names = ["crane", "cold", "permit"];
+        let mut rng = Lcg(5);
+        let (mut asked, mut served, mut nobody) = (0, 0, 0);
+        for case in 0..150 {
+            let depots: Vec<(f64, f64)> = (0..1 + u64::from(case % 5 == 4))
+                .map(|_| (rng.below(100) as f64, rng.below(100) as f64))
+                .collect();
+            let counted = case % 3 == 1;
+            let n = 5 + rng.below(8);
+            let customers: Vec<Value> = (1..=n)
+                .map(|id| {
+                    let mut c = json!({
+                        "id": id, "x": rng.below(100), "y": rng.below(100),
+                        "demand": 1 + rng.below(5), "service_time": 2,
+                        "skills": rng.some_of(&names, 3),
+                    });
+                    if case % 4 >= 2 {
+                        let ready = rng.below(200);
+                        c["time_window"] = json!([ready, ready + 250]);
+                        if case % 4 == 3 {
+                            c["lateness_penalty"] = json!(0.5);
+                        }
+                    }
+                    c
+                })
+                .collect();
+            let vehicles: Vec<Value> = (0..2 + rng.below(3))
+                .map(|k| {
+                    let mut v = json!({
+                        "capacity": 8 + rng.below(8), "fixed_cost": rng.below(30),
+                        "depot": k % depots.len() as u64, "skills": rng.some_of(&names, 2),
+                    });
+                    if counted {
+                        v["count"] = json!(1 + rng.below(2));
+                    }
+                    v
+                })
+                .collect();
+            let request = Request::new(&depots, json!(customers), json!(vehicles));
+            let bounded = case % 7 == 3 && depots.len() == 1;
+            let extra = if bounded {
+                json!({ "max_vehicles": 2 })
+            } else {
+                json!({})
+            };
+            for method in METHODS {
+                let what = format!("case {case} {method}");
+                let out = request.solve(method, extra.clone());
+                request.assert_kept(method, extra.clone(), &out, &what);
+                for c in &request.customers {
+                    let able = (0..request.vehicles.len()).any(|v| request.can(v, c.id));
+                    let left = out.unassigned.contains(&(c.id as usize));
+                    asked += usize::from(!c.skills.is_empty());
+                    served += usize::from(!c.skills.is_empty() && !left);
+                    nobody += usize::from(!able);
+                    assert!(able || left, "{what}: {}", c.id);
+                    if !counted && !bounded && case % 4 < 2 {
+                        assert!(!able || !left, "{what}: {} left out", c.id);
+                    }
+                }
+            }
+        }
+        assert!(
+            asked > 2000 && served > 1200 && nobody > 200,
+            "{asked} {served} {nobody}"
+        );
+    }
+
+    /// Small problems against every way to divide the customers among the kinds and order them.
+    #[test]
+    fn alns_finds_the_cheapest_plan_of_small_problems() {
+        let names = ["a", "b"];
+        let mut rng = Lcg(11);
+        let (mut exact, mut cases) = (0, 0);
+        for case in 0..40 {
+            let n = 6;
+            let customers: Vec<Value> = (1..=n)
+                .map(|id| {
+                    json!({ "id": id, "x": rng.below(60), "y": rng.below(60),
+                            "demand": 1 + rng.below(4), "skills": rng.some_of(&names, 3) })
+                })
+                .collect();
+            let request = Request::new(
+                &[(30.0, 30.0)],
+                json!(customers),
+                json!([
+                    { "capacity": 9, "fixed_cost": 5, "skills": [] },
+                    { "capacity": 7, "fixed_cost": 12, "skills": ["a"] },
+                    { "capacity": 12, "fixed_cost": 25, "cost_per_distance": 1.2, "skills": ["b"] },
+                    { "capacity": 6, "fixed_cost": 40, "skills": ["a", "b"] },
+                ]),
+            );
+            let out = request.solve("alns", json!({ "max_iterations": 400 }));
+            assert!(out.unassigned.is_empty(), "case {case}");
+            let best = cheapest(&request);
+            assert!(
+                out.total_cost >= best - 1e-9,
+                "case {case}: below the least"
+            );
+            assert!(
+                out.total_cost <= best * 1.1,
+                "case {case}: {} {best}",
+                out.total_cost
+            );
+            cases += 1;
+            exact += usize::from(out.total_cost <= best + 1e-9);
+        }
+        assert!(exact * 10 >= cases * 9, "{exact} of {cases}");
+    }
+
+    /// The least cost of serving everyone, by trying all of it: the best tour of every set of
+    /// customers, the cheapest kind for it, the best division into sets.
+    fn cheapest(request: &Request) -> f64 {
+        let n = request.customers.len();
+        let at = |i: usize| (request.customers[i].x, request.customers[i].y);
+        let d = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let depot = request.depots[0];
+        let all = 1usize << n;
+        // The shortest way from the depot through the set that ends at each of its customers.
+        let mut way = vec![vec![f64::INFINITY; n]; all];
+        for set in 1..all {
+            for last in (0..n).filter(|l| set >> l & 1 == 1) {
+                let before = set & !(1 << last);
+                way[set][last] = if before == 0 {
+                    d(depot, at(last))
+                } else {
+                    (0..n)
+                        .filter(|p| before >> p & 1 == 1)
+                        .map(|p| way[before][p] + d(at(p), at(last)))
+                        .fold(f64::INFINITY, f64::min)
+                };
+            }
+        }
+        let route_cost = |set: usize| -> f64 {
+            let members: Vec<usize> = (0..n).filter(|i| set >> i & 1 == 1).collect();
+            let tour = members
+                .iter()
+                .map(|&l| way[set][l] + d(at(l), depot))
+                .fold(f64::INFINITY, f64::min);
+            let load: f64 = members.iter().map(|&i| request.customers[i].demand).sum();
+            request
+                .vehicles
+                .iter()
+                .enumerate()
+                .filter(|(v, kind)| {
+                    load <= kind.capacity
+                        && members
+                            .iter()
+                            .all(|&i| request.can(*v, request.customers[i].id))
+                })
+                .map(|(_, kind)| kind.fixed_cost + kind.cost_per_distance * tour)
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut least = vec![f64::INFINITY; all];
+        least[0] = 0.0;
+        for set in 1..all {
+            let mut part = set;
+            while part > 0 {
+                least[set] = least[set].min(least[set & !part] + route_cost(part));
+                part = (part - 1) & set;
+            }
+        }
+        least[all - 1]
+    }
+
+    /// Skills that decide nothing -- every kind has what is asked -- leave the plan as it is
+    /// without them, to the last digit.
+    #[test]
+    fn skills_every_kind_has_change_nothing() {
+        let customers = |skills: &[&str]| -> Value {
+            (1..=12)
+                .map(|id| {
+                    json!({ "id": id, "x": id * 37 % 41, "y": id * 23 % 29, "demand": 1 + id % 4,
+                            "skills": skills })
+                })
+                .collect()
+        };
+        let vehicles = |skills: &[&str]| {
+            json!([{ "capacity": 8, "fixed_cost": 3, "skills": skills },
+                   { "capacity": 14, "fixed_cost": 9, "skills": skills }])
+        };
+        let plain = Request::new(&[(20.0, 15.0)], customers(&[]), vehicles(&["other"]));
+        let skilled = Request::new(&[(20.0, 15.0)], customers(&["a"]), vehicles(&["a", "b"]));
+        for method in METHODS {
+            let (a, b) = (
+                plain.solve(method, json!({})),
+                skilled.solve(method, json!({})),
+            );
+            assert_eq!(a.routes, b.routes, "{method}");
+            assert_eq!(a.route_vehicles, b.route_vehicles, "{method}");
+            assert_eq!(a.total_cost.to_bits(), b.total_cost.to_bits(), "{method}");
+        }
+    }
+
+    #[test]
+    fn the_checker_names_the_skills_a_vehicle_has_not() {
+        let request = Request::new(
+            &[(0.0, 0.0)],
+            json!([
+                { "id": 7, "x": 1, "y": 0, "skills": ["cold", "crane", "crane"] },
+                { "id": 8, "x": 2, "y": 0 },
+                { "id": 9, "x": 3, "y": 0, "skills": ["unheard of"] },
+            ]),
+            json!([{ "skills": ["cold", "crane"] }, { "skills": ["cold"] }]),
+        );
+        let verdict = request.check(
+            "nn",
+            json!({}),
+            json!({ "routes": [[8, 7], [9]], "route_vehicles": [1, 0] }),
+        );
+        assert_eq!(
+            verdict.violations,
+            [
+                PlanViolation::SkillMissing {
+                    route: 0,
+                    customer: 7,
+                    vehicle: 1,
+                    skills: vec!["crane".into()],
+                },
+                PlanViolation::SkillMissing {
+                    route: 1,
+                    customer: 9,
+                    vehicle: 0,
+                    skills: vec!["unheard of".into()],
+                },
+            ]
+        );
+    }
+
+    /// A pair rides on one vehicle, so that vehicle has to have the skills of both ends.
+    #[test]
+    fn a_pair_asks_for_the_skills_of_both_ends() {
+        let customers = json!([
+            { "id": 1, "x": 5, "y": 0, "demand": 2, "delivery": 2 },
+            { "id": 2, "x": 9, "y": 0, "skills": ["lift"] },
+            { "id": 3, "x": 7, "y": 0, "demand": 1 },
+        ]);
+        let vehicles =
+            json!([{ "capacity": 5 }, { "capacity": 5, "depot": 1, "skills": ["lift"] }]);
+        for method in ["nn", "savings", "alns"] {
+            // The depot next to the pair has no lift: the pair goes to the other one.
+            let two = Request::new(
+                &[(0.0, 0.0), (90.0, 0.0)],
+                customers.clone(),
+                vehicles.clone(),
+            );
+            let out = two.solve(method, json!({}));
+            two.assert_kept(method, json!({}), &out, method);
+            assert!(out.unassigned.is_empty(), "{method}");
+            // No vehicle has one: the pair is left out whole.
+            let none = Request::new(&[(0.0, 0.0)], customers.clone(), json!([{ "capacity": 5 }]));
+            let out = none.solve(method, json!({}));
+            none.assert_kept(method, json!({}), &out, method);
+            assert_eq!(out.unassigned, [1, 2], "{method}");
+        }
+    }
+
+    /// Skills are told apart only by which kinds have them, so hundreds of names are no trouble
+    /// while 128 ways to divide the kinds are the most.
+    #[test]
+    fn too_many_ways_to_divide_the_fleet_are_refused() {
+        let request = |n: usize, own: bool| {
+            let name = |k: usize| format!("s{k}");
+            Request::new(
+                &[(0.0, 0.0)],
+                (0..n)
+                    .map(|k| json!({ "id": k, "x": k, "y": 1, "skills": [name(k)] }))
+                    .collect(),
+                (0..if own { n } else { 2 })
+                    .map(|v| {
+                        let skills: Vec<String> = (0..n)
+                            .filter(|&k| if own { k == v } else { k % 2 == v })
+                            .map(name)
+                            .collect();
+                        json!({ "skills": skills })
+                    })
+                    .collect(),
+            )
+        };
+        let many = request(300, false);
+        let out = many.solve("nn", json!({}));
+        many.assert_kept("nn", json!({}), &out, "300 names");
+        assert!(out.unassigned.is_empty());
+        let most = request(128, true);
+        let out = most.solve("nn", json!({}));
+        most.assert_kept("nn", json!({}), &out, "128 kinds");
+        assert!(out.unassigned.is_empty());
+        let over = request(129, true);
+        let refused = solve(&over.problem(), "nn", &settings("nn", json!({}))).unwrap_err();
+        assert_eq!(refused.code(), Code::ParameterOutOfRange.name());
+        assert_eq!(refused.fields["parameter"], "customers[].skills");
+        assert_eq!(refused.fields["max"], 128.0);
+        assert_eq!(refused.fields["got"], 129);
     }
 }

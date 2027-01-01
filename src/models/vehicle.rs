@@ -1,5 +1,7 @@
 //! Vehicle type with capacity and cost parameters.
 
+use super::{Customer, SkillSet};
+
 /// A vehicle that services routes in a routing problem.
 ///
 /// Using it for a route costs `fixed_cost + cost_per_distance × distance`
@@ -24,6 +26,7 @@ pub struct Vehicle {
     max_distance: Option<f64>,
     max_duration: Option<f64>,
     rest: Option<VehicleBreak>,
+    skills: SkillSet,
 }
 
 /// A rest a driver has to take during a route: `duration` long, starting at some time in
@@ -82,6 +85,7 @@ impl Vehicle {
             max_distance: None,
             max_duration: None,
             rest: None,
+            skills: SkillSet::NONE,
         }
     }
 
@@ -130,6 +134,25 @@ impl Vehicle {
     pub fn with_break(mut self, rest: VehicleBreak) -> Self {
         self.rest = Some(rest);
         self
+    }
+
+    /// Sets what this vehicle can do: it drives through a customer that asks for skills
+    /// ([`Customer::with_skills`]) only if it has them all.
+    pub fn with_skills(mut self, skills: SkillSet) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    /// The skills this vehicle has (none by default).
+    pub fn skills(&self) -> SkillSet {
+        self.skills
+    }
+
+    /// Whether this vehicle has every skill `customer` asks for. Room, time and distance are not
+    /// looked at.
+    #[inline]
+    pub fn can_serve(&self, customer: &Customer) -> bool {
+        self.skills.covers(customer.skills())
     }
 
     /// Vehicle ID.

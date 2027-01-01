@@ -99,7 +99,7 @@ pub fn nearest_neighbor_tw(
             let mut best: Option<(usize, f64)> = None;
 
             for i in 1..n {
-                if visited[i] {
+                if visited[i] || !vehicle.can_serve(&customers[i]) {
                     continue;
                 }
 

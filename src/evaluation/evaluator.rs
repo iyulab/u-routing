@@ -76,6 +76,13 @@ impl<'a> RouteEvaluator<'a> {
             };
 
             let customer = &self.customers[cid];
+            if !self.vehicle.can_serve(customer) {
+                violations.push(Violation::new(ViolationType::SkillMissing {
+                    route_index: 0,
+                    customer_id: cid,
+                    vehicle_id: self.vehicle.id(),
+                }));
+            }
 
             // Check time window
             let service_start = if let Some(tw) = customer.time_window() {

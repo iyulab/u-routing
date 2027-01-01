@@ -14,9 +14,18 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   Insertions, moves between routes, tail exchanges, cutting a route in two and giving a customer a route of its own are
   priced at `fixed_cost + cost_per_distance * distance` of the best vehicles left, within each kind's `count`. It
   starts from a plan of the caller's and never returns a dearer one.
+- `customers[].skills` and `vehicles[].skills` (.NET `Customer.Skills`, `Vehicle.Skills`): names of what a visit asks for
+  and of what a kind of vehicle can do. A route is driven only by a vehicle with every skill its customers ask for, by
+  every method; a customer no vehicle can serve is `unassigned`. A plan check reports a visit by the wrong vehicle as
+  `skill_missing` (`route`, `customer`, `vehicle`, `skills`; .NET `PlanViolation.SkillMissing`). A request without
+  skills is planned as before.
+- Rust: `models::SkillSet`, `Customer::with_skills`, `Vehicle::with_skills`, `Vehicle::can_serve`,
+  `RouteLimits::may_visit` and `ViolationType::SkillMissing`.
 
 ### Changed
 
+- **Breaking (Rust API)**: `RouteLimits` and `RouteDemand` have a field `skills`, and `ViolationType` the variant
+  `SkillMissing`.
 - `"alns"` over several kinds of vehicle runs that search after the plans with one kind each, so it returns other, cheaper
   plans than before for the same seed. On the 40 instances of Golden and Taillard (50 to 100 customers, 10 seconds) the
   cost falls by 6 % on average: 2 % where every kind is unlimited, 13 % where each has a count. With one kind of vehicle

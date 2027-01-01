@@ -29,7 +29,7 @@ use crate::local_search::{minimize_routes, two_opt_improve};
 use crate::models::{Customer, Solution, Vehicle};
 
 use super::chromosome::GiantTour;
-use super::educate::{concatenate, educate, route_vehicle};
+use super::educate::{concatenate, educate};
 use super::split::split;
 use super::split_tw::split_tw;
 
@@ -81,6 +81,9 @@ pub struct RoutingGaProblem {
     apply_local_search: bool,
     /// Whether any customer carries a time window.
     time_windows: bool,
+    /// Whether the split has to check its routes: windows, limits, or a customer that asks for a
+    /// skill the vehicle does not have.
+    constrained: bool,
     /// Whether any window is soft: a route's lateness is then a cost in the fitness.
     soft: bool,
     /// The vehicle's distance and duration limits on each route.
@@ -115,9 +118,10 @@ impl RoutingGaProblem {
             customers,
             distances,
             capacity,
-            vehicle: route_vehicle(capacity, &RouteLimits::NONE),
+            vehicle: RouteLimits::NONE.vehicle(capacity),
             apply_local_search: true,
             time_windows,
+            constrained: time_windows,
             soft,
             limits: RouteLimits::NONE,
             route_cost: 0.0,
@@ -135,12 +139,17 @@ impl RoutingGaProblem {
         self
     }
 
-    /// Plans every route within these distance and duration limits (none by
+    /// Plans every route within these limits (none by
     /// default): the split only cuts routes that keep them, and 2-opt only
     /// takes moves that keep them.
     pub fn with_limits(mut self, limits: RouteLimits) -> Self {
         self.limits = limits;
-        self.vehicle = route_vehicle(self.capacity, &limits).with_fixed_cost(self.route_cost);
+        self.constrained = self.time_windows
+            || !limits.is_unlimited()
+            || !self.customers.iter().all(|c| limits.may_visit(c));
+        self.vehicle = limits
+            .vehicle(self.capacity)
+            .with_fixed_cost(self.route_cost);
         self
     }
 
@@ -255,7 +264,7 @@ impl GaProblem for RoutingGaProblem {
     fn evaluate(&self, individual: &GiantTour) -> f64 {
         // The constrained split cuts only routes that keep the windows and
         // limits; the plain one needs neither check.
-        let result = if self.time_windows || !self.limits.is_unlimited() {
+        let result = if self.constrained {
             split_tw(
                 individual.customers(),
                 &self.customers,
@@ -508,5 +517,45 @@ mod time_window_tests {
         // ... and it still costs more than the plan that serves everyone.
         let reachable = problem(false).evaluate(&GiantTour::new(vec![1, 2]));
         assert!(last > reachable, "{last} vs {reachable}");
+    }
+
+    /// Twelve customers on a grid, every one asking for `skills`.
+    fn asking_for(skills: crate::models::SkillSet) -> RoutingGaProblem {
+        let mut customers = vec![Customer::depot(0.0, 0.0)];
+        for i in 1..=12usize {
+            let (x, y) = ((i * 37 % 19) as f64, (i * 53 % 23) as f64);
+            customers.push(Customer::new(i, x, y, 1, 0.0).with_skills(skills));
+        }
+        let dm = DistanceMatrix::from_customers(&customers);
+        RoutingGaProblem::new(customers, dm, 4)
+    }
+
+    #[test]
+    fn the_search_plans_with_the_skills_of_the_vehicle() {
+        use crate::models::SkillSet;
+        use u_metaheur::ga::{GaConfig, GaRunner};
+        // The vehicle has the skill everyone asks for, so nothing is ruled out and the
+        // search is the one without skills, move for move.
+        let skill = SkillSet::from_bits(1);
+        let vehicle = Vehicle::new(0, 4).with_skills(skill);
+        let config = GaConfig::default()
+            .with_population_size(10)
+            .with_max_generations(5)
+            .with_parallel(false)
+            .with_seed(3);
+        let run = |p: RoutingGaProblem| GaRunner::run(&p, &config).expect("valid");
+        let free = run(asking_for(SkillSet::NONE));
+        let skilled = run(asking_for(skill).with_limits(RouteLimits::of(&vehicle)));
+        assert_eq!(skilled.best.customers(), free.best.customers());
+        assert_eq!(skilled.fitness_history, free.fitness_history);
+    }
+
+    #[test]
+    fn a_customer_the_vehicle_lacks_the_skill_for_is_left_out_by_the_split() {
+        use crate::models::SkillSet;
+        let limits = RouteLimits::of(&Vehicle::new(0, 4));
+        let p = asking_for(SkillSet::from_bits(1)).with_limits(limits);
+        let cost = p.evaluate(&GiantTour::new((1..=12).collect()));
+        assert!((cost - 12.0 * p.unserved_penalty()).abs() < 1e-6, "{cost}");
     }
 }

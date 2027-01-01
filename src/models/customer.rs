@@ -1,5 +1,7 @@
 //! Customer and time window types.
 
+use super::SkillSet;
+
 /// A time window constraint for service at a customer location.
 ///
 /// The vehicle must arrive no later than `due` and may arrive as early as
@@ -105,6 +107,7 @@ pub struct Customer {
     delivery: Option<usize>,
     /// On a delivery: the table index of the pickup its load comes from.
     pickup: Option<usize>,
+    skills: SkillSet,
 }
 
 impl Customer {
@@ -121,6 +124,7 @@ impl Customer {
             depot: false,
             delivery: None,
             pickup: None,
+            skills: SkillSet::NONE,
         }
     }
 
@@ -206,6 +210,19 @@ impl Customer {
     pub fn delivery_of(mut self, pickup: usize) -> Self {
         self.pickup = Some(pickup);
         self
+    }
+
+    /// Sets what this customer asks of its vehicle: only a vehicle that has every one of these
+    /// skills ([`Vehicle::with_skills`](super::Vehicle::with_skills)) may drive a route through it.
+    pub fn with_skills(mut self, skills: SkillSet) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    /// The skills this customer asks of its vehicle (none by default).
+    #[inline]
+    pub fn skills(&self) -> SkillSet {
+        self.skills
     }
 
     /// For a pickup, the table index of the delivery its load goes to.
