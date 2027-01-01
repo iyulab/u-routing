@@ -8,6 +8,10 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.31.0] - 2027-01-01
+
+The .NET client is `URouting` 0.28.0.
+
 ### Added
 
 - `alns::mixed_fleet`: a search over a fleet of several kinds of vehicle in which every route has a kind of its own.
