@@ -72,6 +72,17 @@ impl TimeWindow {
     }
 }
 
+/// A bound on the time between the starts of two visits ([`Customer::with_link`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StartLink {
+    /// The table row of the customer whose start is bounded by this customer's.
+    pub to: usize,
+    /// The least `start(to) - start(this)`; negative infinity for none.
+    pub min: f64,
+    /// The most `start(to) - start(this)`; infinity for none.
+    pub max: f64,
+}
+
 /// A customer (or depot) in a routing problem.
 ///
 /// A problem lists its locations in one table: the depots first, then the
@@ -108,6 +119,7 @@ pub struct Customer {
     /// On a delivery: the table index of the pickup its load comes from.
     pickup: Option<usize>,
     skills: SkillSet,
+    links: Vec<StartLink>,
 }
 
 impl Customer {
@@ -125,6 +137,7 @@ impl Customer {
             delivery: None,
             pickup: None,
             skills: SkillSet::NONE,
+            links: Vec::new(),
         }
     }
 
@@ -217,6 +230,31 @@ impl Customer {
     pub fn with_skills(mut self, skills: SkillSet) -> Self {
         self.skills = skills;
         self
+    }
+
+    /// Ties the start of the visit at the customer in table row `to` to the start of this one:
+    /// `min <= start(to) - start(this) <= max`. `(0, 0)` has the two start together, `(0, inf)` has
+    /// `to` start no earlier than this one, and a negative `min` lets it start before. The two may
+    /// be on different routes, whose vehicles then wait for each other. A customer can carry
+    /// several links and be named by several; linked customers are served all or none.
+    ///
+    /// Returns `None` if a bound is NaN, `min` is above `max`, or no time lies between them
+    /// (`min` infinite, `max` negative infinite).
+    pub fn with_link(mut self, to: usize, min: f64, max: f64) -> Option<Self> {
+        if min.is_nan() || max.is_nan() || min > max {
+            return None;
+        }
+        if min == f64::INFINITY || max == f64::NEG_INFINITY {
+            return None;
+        }
+        self.links.push(StartLink { to, min, max });
+        Some(self)
+    }
+
+    /// The links stated on this customer ([`Customer::with_link`]), not those that name it.
+    #[inline]
+    pub fn links(&self) -> &[StartLink] {
+        &self.links
     }
 
     /// The skills this customer asks of its vehicle (none by default).

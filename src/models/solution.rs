@@ -77,6 +77,21 @@ pub enum ViolationType {
         /// The delivery's customer ID.
         delivery_id: usize,
     },
+    /// No start times keep this link ([`Customer::with_link`](super::Customer::with_link)): the
+    /// routes of its customers wait for each other, or their way there takes longer than it allows.
+    LinkBroken {
+        /// The customer that states the link.
+        from_id: usize,
+        /// The customer it names.
+        to_id: usize,
+    },
+    /// One customer of a link is served and the other is not.
+    LinkSplit {
+        /// The customer that states the link.
+        from_id: usize,
+        /// The customer it names.
+        to_id: usize,
+    },
     /// A route visits something that is not a customer of the problem: an id
     /// past the last customer, or the depot.
     UnknownCustomer {

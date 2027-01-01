@@ -48,7 +48,21 @@ impl<'a> RouteEvaluator<'a> {
     /// Builds a route from a sequence of customer IDs, computing timing and load.
     ///
     /// Returns the constructed route and any constraint violations found.
+    ///
+    /// The route is timed on its own: a customer's links to visits on other routes
+    /// ([`Customer::with_link`]) are not looked at.
     pub fn build_route(&self, customer_ids: &[usize]) -> (Route, Vec<Violation>) {
+        self.build_route_not_before(customer_ids, None)
+    }
+
+    /// [`RouteEvaluator::build_route`] with each service starting no earlier than its entry in
+    /// `starts`, where the vehicle waits for other routes: such a wait makes the visit late like a
+    /// late arrival does. Not for a vehicle with a break, whose place depends on every start.
+    pub(crate) fn build_route_not_before(
+        &self,
+        customer_ids: &[usize],
+        starts: Option<&[f64]>,
+    ) -> (Route, Vec<Violation>) {
         let mut route = Route::new(self.vehicle.id());
         let mut violations = Vec::new();
         let depot_id = self.vehicle.depot_id();
@@ -74,6 +88,7 @@ impl<'a> RouteEvaluator<'a> {
                 Some((at, start)) if at == index => start + rest.map_or(0.0, |b| b.duration()),
                 _ => arrival,
             };
+            let ready_at = starts.map_or(ready_at, |s| ready_at.max(s[index]));
 
             let customer = &self.customers[cid];
             if !self.vehicle.can_serve(customer) {

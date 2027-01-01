@@ -2,6 +2,7 @@
 
 mod check;
 mod evaluator;
+mod links;
 mod schedule;
 
 pub use check::{check_solution, Fleet};
@@ -23,6 +24,12 @@ pub fn has_pairs(customers: &[Customer]) -> bool {
     customers
         .iter()
         .any(|c| c.delivery_index().is_some() || c.pickup_index().is_some())
+}
+
+/// Whether any customer's start is tied to another's ([`Customer::with_link`]) -- the case where
+/// the clock of a route depends on the other routes of the plan.
+pub fn has_links(customers: &[Customer]) -> bool {
+    customers.iter().any(|c| !c.links().is_empty())
 }
 
 /// Appends to `route` the deliveries of the pickups on it that it does not deliver yet, in the order

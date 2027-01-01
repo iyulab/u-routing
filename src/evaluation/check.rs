@@ -1,6 +1,7 @@
 //! Checking a whole plan against its problem.
 
-use super::RouteEvaluator;
+use super::links::linked_starts;
+use super::{has_links, RouteEvaluator};
 use crate::distance::DistanceMatrix;
 use crate::models::{num_depots, Customer, Solution, Vehicle, Violation, ViolationType};
 
@@ -34,6 +35,12 @@ const DISTANCE_TOLERANCE: f64 = 1e-6;
 /// customer sequence alone, starting and ending at that vehicle's depot
 /// ([`Vehicle::depot_id`], which has to be one of the depots) -- the visit
 /// timings a route carries are recomputed, not trusted.
+///
+/// Customers tied by a link ([`Customer::with_link`]) have to be served all or none, and the
+/// routes are then timed together: every service starts as early as the routes, the windows and
+/// the links let it, and windows, limits and lateness are judged on those starts. A link no start
+/// times can keep is reported, and the plan judged without it. A vehicle with a break cannot be
+/// timed in a problem with links: each route of one is reported as a break that cannot be placed.
 ///
 /// # Complexity
 /// O(n + r) for n visits and r routes, after the O(1) distance lookups.
@@ -86,6 +93,32 @@ pub fn check_solution(
         }
     }
 
+    // Linked routes are timed together: the routes that can be timed at all, in plan order.
+    let linked = has_links(customers);
+    let mut together: Vec<Option<Vec<f64>>> = vec![None; solution.num_routes()];
+    if linked {
+        let plan: Vec<(usize, usize, Vec<usize>)> = solution
+            .routes()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, route)| {
+                let vehicle = fleet.vehicles.get(route.vehicle_id())?;
+                let ids = route.customer_ids();
+                ids.iter()
+                    .all(|&id| is_customer(id))
+                    .then(|| (index, vehicle.depot_id(), ids))
+            })
+            .collect();
+        let stops: Vec<_> = plan.iter().map(|(_, d, ids)| (*d, &ids[..])).collect();
+        let clock = linked_starts(&stops, customers, distances);
+        for ((index, _, _), starts) in plan.iter().zip(clock.starts) {
+            together[*index] = Some(starts);
+        }
+        for (from_id, to_id) in clock.broken {
+            push(ViolationType::LinkBroken { from_id, to_id });
+        }
+    }
+
     let mut served = vec![false; customers.len()];
     // The route that serves each customer (its first visit).
     let mut route_of: Vec<Option<usize>> = vec![None; customers.len()];
@@ -133,8 +166,12 @@ pub fn check_solution(
         if !known {
             continue;
         }
-        let (timed, route_violations) =
-            RouteEvaluator::new(customers, distances, vehicle).build_route(&ids);
+        let (timed, route_violations) = RouteEvaluator::new(customers, distances, vehicle)
+            .build_route_not_before(&ids, together[route_index].as_deref());
+        // Where a break goes depends on every start of the route, and no start is the route's own.
+        if linked && vehicle.rest().is_some() {
+            push(ViolationType::BreakNotPlaceable { route_index });
+        }
         for mut v in route_violations {
             match &mut v.kind {
                 ViolationType::CapacityExceeded { route_index: r, .. }
@@ -174,6 +211,19 @@ pub fn check_solution(
                 push(ViolationType::PairSplit {
                     pickup_id: pickup,
                     delivery_id: delivery,
+                });
+            }
+        }
+    }
+
+    // Linked customers are served all or none.
+    for (from_id, customer) in customers.iter().enumerate().skip(depots) {
+        for link in customer.links() {
+            let on = |id: usize| served.get(id).copied().unwrap_or(false);
+            if on(from_id) != on(link.to) {
+                push(ViolationType::LinkSplit {
+                    from_id,
+                    to_id: link.to,
                 });
             }
         }
@@ -607,5 +657,107 @@ mod tests {
                 delivery_id: 2
             }]
         ));
+    }
+
+    /// Customers 1 and 2 (x = 1, 2) on one route and 3 and 4 (y = 3, 4) on another.
+    fn linked(links: &[(usize, usize, f64, f64)]) -> (Vec<Customer>, DistanceMatrix) {
+        let (mut c, dm) = four();
+        for &(from, to, min, max) in links {
+            c[from] = c[from].clone().with_link(to, min, max).expect("a link");
+        }
+        (c, dm)
+    }
+
+    fn one_kind(vehicles: &[Vehicle]) -> Fleet<'_> {
+        Fleet {
+            vehicles,
+            counts: &[],
+            max_routes: None,
+        }
+    }
+
+    #[test]
+    fn linked_routes_are_judged_on_the_starts_they_have_together() {
+        // 1 (reached at 1) together with 4 (at 4): 1 waits, and 2 after it starts at 5.
+        let (mut c, dm) = linked(&[(1, 4, 0.0, 0.0)]);
+        let vehicles = [Vehicle::new(0, 10)];
+        let s = plan(vec![route(0, &[1, 2], &dm), route(0, &[3, 4], &dm)], &[]);
+        assert!(check_solution(&c, &dm, &one_kind(&vehicles), &s).is_empty());
+
+        // A window of 2 that closes at 4.5 is kept by the route alone, not by the plan.
+        let window = TimeWindow::new(0.0, 4.5).expect("a window");
+        c[2] = c[2].clone().with_time_window(window.clone());
+        assert_eq!(
+            kinds(&check_solution(&c, &dm, &one_kind(&vehicles), &s)),
+            [&ViolationType::TimeWindowViolated {
+                route_index: 0,
+                customer_id: 2,
+                arrival: 5.0,
+                due: 4.5,
+            }]
+        );
+        // A soft one costs its lateness, and a wait for the partner is late too.
+        c[2] = c[2].clone().with_lateness_penalty(2.0).expect("a penalty");
+        c[1] = c[1]
+            .clone()
+            .with_time_window(TimeWindow::new(0.0, 1.0).expect("a window"))
+            .with_lateness_penalty(10.0)
+            .expect("a penalty");
+        let mut first = route(0, &[1, 2], &dm);
+        first.set_lateness(3.5, 31.0);
+        let s = plan(vec![first, route(0, &[3, 4], &dm)], &[]);
+        assert!(check_solution(&c, &dm, &one_kind(&vehicles), &s).is_empty());
+        // Duration: the first route is back at 7, 4 on its own.
+        let short = [
+            Vehicle::new(0, 10),
+            Vehicle::new(1, 10).with_max_duration(6.0),
+        ];
+        let mut first = route(1, &[1, 2], &dm);
+        first.set_lateness(3.5, 31.0);
+        let s = plan(vec![first, route(0, &[3, 4], &dm)], &[]);
+        assert_eq!(
+            kinds(&check_solution(&c, &dm, &one_kind(&short), &s)),
+            [&ViolationType::MaxDurationExceeded {
+                route_index: 0,
+                duration: 7.0,
+                max_duration: 6.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn links_that_cannot_be_kept_or_are_half_served_are_reported() {
+        let vehicles = [Vehicle::new(0, 10)];
+        let (c, dm) = linked(&[(1, 4, 0.0, 0.0), (2, 3, 0.0, 0.0)]);
+        let crossed = plan(vec![route(0, &[1, 2], &dm), route(0, &[3, 4], &dm)], &[]);
+        assert_eq!(
+            kinds(&check_solution(&c, &dm, &one_kind(&vehicles), &crossed)),
+            [&ViolationType::LinkBroken {
+                from_id: 2,
+                to_id: 3
+            }]
+        );
+        let half = plan(vec![route(0, &[1, 2], &dm), route(0, &[4], &dm)], &[3]);
+        assert_eq!(
+            kinds(&check_solution(&c, &dm, &one_kind(&vehicles), &half)),
+            [&ViolationType::LinkSplit {
+                from_id: 2,
+                to_id: 3
+            }]
+        );
+        let neither = plan(vec![route(0, &[1], &dm), route(0, &[4], &dm)], &[2, 3]);
+        assert!(check_solution(&c, &dm, &one_kind(&vehicles), &neither).is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_with_a_break_is_not_timed_with_links() {
+        let (c, dm) = linked(&[(1, 4, 0.0, 0.0)]);
+        let rest = crate::models::VehicleBreak::new(0.0, 100.0, 1.0);
+        let vehicles = [Vehicle::new(0, 10), Vehicle::new(1, 10).with_break(rest)];
+        let s = plan(vec![route(1, &[1, 2], &dm), route(0, &[3, 4], &dm)], &[]);
+        assert_eq!(
+            kinds(&check_solution(&c, &dm, &one_kind(&vehicles), &s)),
+            [&ViolationType::BreakNotPlaceable { route_index: 0 }]
+        );
     }
 }
