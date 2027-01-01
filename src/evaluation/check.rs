@@ -63,7 +63,7 @@ const DISTANCE_TOLERANCE: f64 = 1e-6;
 ///
 /// let mut route = Route::new(0);
 /// for id in [1, 2] {
-///     route.push_visit(Visit { customer_id: id, arrival_time: 0.0, departure_time: 0.0, load_after: 0 });
+///     route.push_visit(Visit { customer_id: id, arrival_time: 0.0, start_time: 0.0, departure_time: 0.0, load_after: 0 });
 /// }
 /// route.set_total_distance(20.0); // 5 out, 5 across, 10 back
 /// let mut plan = Solution::new();
@@ -271,6 +271,7 @@ mod tests {
             r.push_visit(Visit {
                 customer_id: id,
                 arrival_time: 0.0,
+                start_time: 0.0,
                 departure_time: 0.0,
                 load_after: 0,
             });
@@ -322,6 +323,7 @@ mod tests {
             r.push_visit(Visit {
                 customer_id: id,
                 arrival_time: 0.0,
+                start_time: 0.0,
                 departure_time: 0.0,
                 load_after: 0,
             });
@@ -686,7 +688,7 @@ mod tests {
 
         // A window of 2 that closes at 4.5 is kept by the route alone, not by the plan.
         let window = TimeWindow::new(0.0, 4.5).expect("a window");
-        c[2] = c[2].clone().with_time_window(window.clone());
+        c[2] = c[2].clone().with_time_window(window);
         assert_eq!(
             kinds(&check_solution(&c, &dm, &one_kind(&vehicles), &s)),
             [&ViolationType::TimeWindowViolated {

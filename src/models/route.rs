@@ -9,6 +9,8 @@ pub struct Visit {
     pub customer_id: usize,
     /// Arrival time at this customer.
     pub arrival_time: f64,
+    /// When the service starts: on arrival, or later where the vehicle waits.
+    pub start_time: f64,
     /// Departure time (arrival + waiting + service duration).
     pub departure_time: f64,
     /// Cumulative load after this visit.
@@ -28,6 +30,7 @@ pub struct Visit {
 /// route.push_visit(Visit {
 ///     customer_id: 1,
 ///     arrival_time: 10.0,
+///     start_time: 10.0,
 ///     departure_time: 20.0,
 ///     load_after: 10,
 /// });
@@ -170,12 +173,14 @@ mod tests {
         r.push_visit(Visit {
             customer_id: 5,
             arrival_time: 10.0,
+            start_time: 10.0,
             departure_time: 15.0,
             load_after: 20,
         });
         r.push_visit(Visit {
             customer_id: 3,
             arrival_time: 20.0,
+            start_time: 20.0,
             departure_time: 25.0,
             load_after: 35,
         });
@@ -189,6 +194,7 @@ mod tests {
         let a = Visit {
             customer_id: 1,
             arrival_time: 10.0,
+            start_time: 10.0,
             departure_time: 20.0,
             load_after: 5,
         };

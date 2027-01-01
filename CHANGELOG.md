@@ -8,6 +8,23 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Added
+
+- `customers[].links` (.NET `Customer.Links`, `StartLink`): the start of another visit at least `min` and at most `max`
+  after the start of this one, on the same route or on another whose vehicle then waits -- `0` and `0` start the two
+  together. Planned by `"alns"`, with several depots and kinds of vehicle; the other methods, a vehicle with a `break`, a
+  `delivery` and `config.balance` are refused in a request with links. A plan check times the routes together and
+  reports `link_broken` and `link_split` (`customer`, `linked`; .NET `PlanViolation.LinkBroken`, `LinkSplit`).
+- `route_summaries[].starts` (.NET `RouteSummary.Starts`): when the service of each stop starts.
+- Rust: `alns::linked_fleet`, `Customer::with_link`, `models::StartLink`, `evaluation::has_links` and the violations
+  `LinkBroken` and `LinkSplit`.
+
+### Changed
+
+- **Breaking (Rust API)**: `Visit` has a field `start_time`, and `ViolationType` the variants `LinkBroken` and
+  `LinkSplit`.
+- **Breaking (.NET)**: `RouteSummary` has the positional member `Starts`, before `Workload`.
+
 ## [0.31.0] - 2027-01-01
 
 The .NET client is `URouting` 0.28.0.

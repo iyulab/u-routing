@@ -113,6 +113,12 @@ public readonly record struct TimeWindow(double Ready, double Due);
 /// <see cref="Vehicle.Skills"/> hold every one of them drives a route through this customer. One no vehicle
 /// has the skills (and the capacity) for is reported unassigned. <c>null</c> or empty asks for none.
 /// </para>
+/// <para>
+/// <paramref name="Links"/> tie the start of other visits to the start of this one, on the same route or on
+/// another: the vehicles then wait for each other. Customers tied together are served all or none.
+/// <see cref="RoutingMethod.Alns"/> plans them, for vehicles without a <see cref="Vehicle.Break"/>, beside
+/// customers without a <paramref name="Delivery"/> and without <see cref="VrpConfig.Balance"/>.
+/// </para>
 /// </remarks>
 public sealed record Customer(
     long Id,
@@ -123,7 +129,19 @@ public sealed record Customer(
     TimeWindow? TimeWindow = null,
     double? LatenessPenalty = null,
     long? Delivery = null,
-    IReadOnlyList<string>? Skills = null);
+    IReadOnlyList<string>? Skills = null,
+    IReadOnlyList<StartLink>? Links = null);
+
+/// <summary>
+/// A bound on the time between the starts of two visits (<see cref="URouting.Customer.Links"/>): the service at
+/// <paramref name="Customer"/> starts at least <paramref name="Min"/> and at most <paramref name="Max"/>
+/// after the one at the customer that states the link. Both <c>0</c> start the two together; a negative
+/// <paramref name="Min"/> lets the other start before; <c>null</c> is no bound.
+/// </summary>
+/// <param name="Customer">The id of the other customer.</param>
+/// <param name="Min">The least time from this customer's start to the other's.</param>
+/// <param name="Max">The most time from this customer's start to the other's.</param>
+public readonly record struct StartLink(long Customer, double? Min = null, double? Max = null);
 
 /// <summary>
 /// A vehicle. <see cref="Capacity"/> <c>null</c> means effectively unlimited; a
@@ -269,8 +287,12 @@ public sealed record VrpSolution(
 /// </param>
 /// <param name="Lateness">How late the route is, summed over its customers with a soft window (<see cref="Customer.LatenessPenalty"/>); <c>0</c> when every window is met or hard.</param>
 /// <param name="LatenessCost">What that lateness costs, in units of distance: each customer's lateness times its penalty, summed.</param>
+/// <param name="Starts">
+/// When the service of each stop starts, in the order of the route: on arrival, or later where the vehicle
+/// waits for the time window to open, for its break to end or for another vehicle (<see cref="Customer.Links"/>).
+/// </param>
 /// <param name="Workload">What <see cref="VrpConfig.Balance"/> counts for this route; <c>null</c> without a balance.</param>
-public sealed record RouteSummary(double Distance, long Load, double Cost, double Duration, double Lateness, double LatenessCost, double? Workload);
+public sealed record RouteSummary(double Distance, long Load, double Cost, double Duration, double Lateness, double LatenessCost, IReadOnlyList<double> Starts, double? Workload);
 
 /// <summary>
 /// Why the method stopped — the run's own account of the plan it returned.
@@ -345,6 +367,8 @@ public sealed record PlanCheck(bool Feasible, IReadOnlyList<PlanViolation> Viola
 [JsonDerivedType(typeof(SkillMissing), "skill_missing")]
 [JsonDerivedType(typeof(PairOrder), "pair_order")]
 [JsonDerivedType(typeof(PairSplit), "pair_split")]
+[JsonDerivedType(typeof(LinkBroken), "link_broken")]
+[JsonDerivedType(typeof(LinkSplit), "link_split")]
 [JsonDerivedType(typeof(UnknownCustomer), "unknown_customer")]
 [JsonDerivedType(typeof(CustomerVisitedTwice), "customer_visited_twice")]
 [JsonDerivedType(typeof(CustomerMissing), "customer_missing")]
@@ -382,6 +406,14 @@ public abstract record PlanViolation
     public sealed record PairOrder(int Route, long Pickup, long Delivery) : PlanViolation;
     /// <summary>The pickup and its delivery are not on one route: on two routes, or one is unassigned.</summary>
     public sealed record PairSplit(long Pickup, long Delivery) : PlanViolation;
+    /// <summary>
+    /// No start times keep the link <paramref name="Customer"/> states to <paramref name="Linked"/>
+    /// (<see cref="URouting.Customer.Links"/>): their routes wait for each other, or the way between them is longer
+    /// than the link allows. The rest of the plan is judged without it.
+    /// </summary>
+    public sealed record LinkBroken(long Customer, long Linked) : PlanViolation;
+    /// <summary>One of two customers tied by a link is on a route and the other is not.</summary>
+    public sealed record LinkSplit(long Customer, long Linked) : PlanViolation;
     /// <summary>The route visits an id no customer of the request has.</summary>
     public sealed record UnknownCustomer(int Route, long Customer) : PlanViolation;
     /// <summary>The customer is visited a second time, on this route.</summary>

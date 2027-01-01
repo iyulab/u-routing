@@ -215,4 +215,28 @@ for (const method of ['nn', 'savings', 'ga', 'alns']) {
     method + ': the wrong vehicle ' + JSON.stringify(wrong.violations))
 }
 
+// Links: two vehicles start a visit together, the starts say so, and the plan check names a link
+// that is broken or half served.
+{
+  const problem = {
+    depots: [depot], method: 'alns', config: { seed: 1, max_iterations: 100 },
+    customers: [
+      { id: 1, x: 50, y: 0, service_time: 5, links: [{ customer: 2, min: 0, max: 0 }] },
+      { id: 2, x: 50, y: 0, service_time: 5 }, { id: 3, x: 50, y: 20, service_time: 5 },
+    ],
+    vehicles: [{ count: 2 }],
+  }
+  const out = m.solve_vrp(problem)
+  const start = Object.fromEntries(out.routes.flatMap((r, i) => r.map((id, k) => [id, out.route_summaries[i].starts[k]])))
+  ok(out.unassigned.length === 0 && Math.abs(start[1] - start[2]) < 1e-9, 'links: starts ' + JSON.stringify(start))
+  const broken = m.check_vrp_solution(problem, { routes: [[1, 2], [3]] }).violations
+  ok(JSON.stringify(broken) === '[{"code":"link_broken","customer":1,"linked":2}]', 'links: ' + JSON.stringify(broken))
+  const half = m.check_vrp_solution(problem, { routes: [[1, 3]], unassigned: [2] }).violations
+  ok(JSON.stringify(half) === '[{"code":"link_split","customer":1,"linked":2}]', 'links: ' + JSON.stringify(half))
+  let refused
+  try { m.solve_vrp({ ...problem, method: 'savings', config: {} }) } catch (e) { refused = e }
+  ok(refused && refused.code === 'invalid_option' && refused.parameter === 'method',
+    'links under savings: ' + (refused ? refused.code + ' ' + refused.parameter : 'accepted'))
+}
+
 console.log(`behaviour gate: ok (${checks} checks)`)

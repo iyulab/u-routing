@@ -257,6 +257,38 @@ public class RoutingClientTests
     }
 
     [Fact]
+    public void Two_vehicles_start_together_where_a_visit_takes_two()
+    {
+        var request = new VrpRequest([new(0, 0)],
+            [
+                new(1, 50, 0, ServiceTime: 5, Links: [new(2, Min: 0, Max: 0)]), new(2, 50, 0, ServiceTime: 5),
+                new(3, 50, 20, ServiceTime: 5),
+            ])
+        {
+            Vehicles = [new(Count: 2)],
+            Method = RoutingMethod.Alns,
+            Config = new() { Seed = 1, MaxIterations = 100 },
+        };
+        var plan = _client.SolveVrp(request);
+        Assert.Empty(plan.Unassigned);
+        var starts = plan.Routes.Zip(plan.RouteSummaries)
+            .SelectMany(r => r.First.Zip(r.Second.Starts)).ToDictionary(s => s.First, s => s.Second);
+        Assert.Equal(starts[1], starts[2], 9);
+        Assert.True(_client.CheckSolution(request, VrpPlan.Of(plan)).Feasible);
+
+        var late = _client.CheckSolution(request, new VrpPlan([[1L, 2L], [3L]]) { RouteVehicles = [0, 0] });
+        var broken = Assert.IsType<PlanViolation.LinkBroken>(Assert.Single(late.Violations));
+        Assert.Equal((1L, 2L), (broken.Customer, broken.Linked));
+        var half = _client.CheckSolution(request,
+            new VrpPlan([[1L, 3L]]) { RouteVehicles = [0], Unassigned = [2] });
+        Assert.Equal(new PlanViolation.LinkSplit(1, 2), Assert.Single(half.Violations));
+
+        var refused = Assert.Throws<RoutingException>(
+            () => _client.SolveVrp(request with { Method = RoutingMethod.Savings, Config = null }));
+        Assert.Equal(("invalid_option", "method"), (refused.ErrorCode, refused.Parameter));
+    }
+
+    [Fact]
     public void A_delivery_the_engine_cannot_pair_is_refused_where_it_is_given()
     {
         var unknown = Assert.Throws<RoutingException>(() =>

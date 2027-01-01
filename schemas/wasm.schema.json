@@ -198,6 +198,13 @@
             "null"
           ]
         },
+        "links": {
+          "description": "Ties the start of other visits to the start of this one, on the same route or on another: the\nvehicles then wait for each other. A customer may state several links and be named by\nseveral; customers tied together are served all or none. Planned by the `\"alns\"` method, for\nvehicles without a `break`, beside customers without a `delivery` and without\n`config.balance`. Absent or empty: this customer states none.",
+          "items": {
+            "$ref": "#/$defs/InputLink"
+          },
+          "type": "array"
+        },
         "service_time": {
           "default": 0.0,
           "format": "double",
@@ -257,6 +264,39 @@
       "required": [
         "x",
         "y"
+      ],
+      "type": "object"
+    },
+    "InputLink": {
+      "additionalProperties": false,
+      "description": "A bound on the time between the starts of two visits.",
+      "properties": {
+        "customer": {
+          "description": "The `id` of the other customer.",
+          "format": "int128",
+          "type": "integer"
+        },
+        "max": {
+          "default": null,
+          "description": "The other customer's service starts at most this long after this one's. Absent or `null`:\nno bound.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min": {
+          "default": null,
+          "description": "The other customer's service starts at least this long after this one's; negative: it may\nstart up to that long before. `0` with `max: 0` starts the two together. Absent or `null`:\nno bound.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "customer"
       ],
       "type": "object"
     },
@@ -697,6 +737,54 @@
         },
         {
           "additionalProperties": false,
+          "description": "No start times keep the link `customer` states to `linked`: their routes wait for each\nother, or the way between them is longer than the link allows. Every link is tried in the\norder given, and the rest of the plan is judged without those reported.",
+          "properties": {
+            "code": {
+              "const": "link_broken",
+              "type": "string"
+            },
+            "customer": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "linked": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "code",
+            "customer",
+            "linked"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One of `customer` and `linked`, which a link ties together, is on a route and the other is\nnot.",
+          "properties": {
+            "code": {
+              "const": "link_split",
+              "type": "string"
+            },
+            "customer": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "linked": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "code",
+            "customer",
+            "linked"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The route visits an id that is no customer of the request.",
           "properties": {
             "code": {
@@ -996,6 +1084,14 @@
           "format": "int64",
           "type": "integer"
         },
+        "starts": {
+          "description": "When the service of each stop starts, in the order of the route: on arrival, or later where\nthe vehicle waits for the time window to open, for its break to end or for another vehicle\n(`customers[].links`).",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "array"
+        },
         "workload": {
           "description": "What `config.balance.quantity` counts for this route; `null` without\n`config.balance`.",
           "format": "double",
@@ -1011,7 +1107,8 @@
         "cost",
         "duration",
         "lateness",
-        "lateness_cost"
+        "lateness_cost",
+        "starts"
       ],
       "type": "object"
     },

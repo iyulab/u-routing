@@ -15,16 +15,17 @@ use serde_json::json;
 
 use crate::alns::destroy::StringRemoval;
 use crate::alns::repair::BlinkInsertion;
-use crate::alns::{fewer_routes, mixed_fleet, RoutingAlnsProblem, RoutingSolution};
+use crate::alns::{fewer_routes, linked_fleet, mixed_fleet, RoutingAlnsProblem, RoutingSolution};
 use crate::assignment::{assign_types, RouteDemand, VehicleType};
 use crate::balance::{self, Balance, Quantity, RouteFigures};
 use crate::constructive::{
     by_depot, clarke_wright_savings, nearest_neighbor, nearest_neighbor_tw, subproblem, Share,
 };
 use crate::distance::DistanceMatrix;
+use crate::evaluation::links::linked_starts;
 use crate::evaluation::{
-    has_pairs, has_soft_windows, has_time_windows, route_checks_needed, route_eval, route_feasible,
-    route_peak_load, RouteEvaluator, RouteLimits,
+    has_links, has_pairs, has_soft_windows, has_time_windows, route_checks_needed, route_eval,
+    route_feasible, route_peak_load, RouteEvaluator, RouteLimits,
 };
 use crate::fleet::{cheapest_insertion, limit_routes, units_of};
 use crate::ga::RoutingGaProblem;
@@ -541,6 +542,37 @@ pub(crate) struct InputCustomer {
     #[serde(default)]
     #[cfg_attr(feature = "wasm", tsify(optional))]
     skills: Vec<String>,
+    /// Ties the start of other visits to the start of this one, on the same route or on another: the
+    /// vehicles then wait for each other. A customer may state several links and be named by
+    /// several; customers tied together are served all or none. Planned by the `"alns"` method, for
+    /// vehicles without a `break`, beside customers without a `delivery` and without
+    /// `config.balance`. Absent or empty: this customer states none.
+    #[serde(default)]
+    #[cfg_attr(feature = "wasm", tsify(optional))]
+    links: Vec<InputLink>,
+}
+
+/// A bound on the time between the starts of two visits.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[cfg_attr(all(test, feature = "wasm"), derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InputLink {
+    /// The `id` of the other customer.
+    #[serde(deserialize_with = "whole")]
+    #[cfg_attr(feature = "wasm", tsify(type = "number"))]
+    customer: i128,
+    /// The other customer's service starts at least this long after this one's; negative: it may
+    /// start up to that long before. `0` with `max: 0` starts the two together. Absent or `null`:
+    /// no bound.
+    #[serde(default)]
+    #[cfg_attr(feature = "wasm", tsify(optional, type = "number | null"))]
+    min: Option<f64>,
+    /// The other customer's service starts at most this long after this one's. Absent or `null`:
+    /// no bound.
+    #[serde(default)]
+    #[cfg_attr(feature = "wasm", tsify(optional, type = "number | null"))]
+    max: Option<f64>,
 }
 
 impl InputCustomer {
@@ -788,6 +820,10 @@ pub(crate) struct RouteSummary {
     /// What that lateness costs, in units of distance: each customer's lateness times its
     /// `lateness_penalty`, summed. `0` without a soft window.
     pub(crate) lateness_cost: f64,
+    /// When the service of each stop starts, in the order of the route: on arrival, or later where
+    /// the vehicle waits for the time window to open, for its break to end or for another vehicle
+    /// (`customers[].links`).
+    pub(crate) starts: Vec<f64>,
     /// What `config.balance.quantity` counts for this route; `null` without
     /// `config.balance`.
     #[cfg_attr(feature = "wasm", tsify(type = "number | null"))]
@@ -1082,6 +1118,7 @@ pub(crate) fn solve(
     } = *problem;
     let method = Method::parse(method)?;
     refuse_unread_settings(method, config)?;
+    refuse_unsupported_links(method, input_customers, input_vehicles, config)?;
     require_depots(depots)?;
     // At least one route, or no limit at all: 0 is a range refusal like -1.
     let max_vehicles = config
@@ -1145,26 +1182,47 @@ pub(crate) fn solve(
         max_vehicles,
         balance,
     };
-    let plan = if depots.len() == 1 {
+    let linked = has_links(&customers);
+    let plan = if linked {
+        plan_linked(&planning, &customers, &dm, &fleet)?
+    } else if depots.len() == 1 {
         plan_one_depot(&planning, &customers, &dm, &fleet, &vehicles)?
     } else {
         plan_by_depots(&planning, &customers, &dm, &fleet, &vehicles)?
     };
+    // Routes that wait for each other are timed together.
+    let together: Option<Vec<Vec<f64>>> = linked.then(|| {
+        let stops: Vec<(usize, &[usize])> = plan
+            .routes
+            .iter()
+            .zip(&plan.vehicles)
+            .map(|(route, &v)| (vehicles[v].depot_id(), &route[..]))
+            .collect();
+        linked_starts(&stops, &customers, &dm).starts
+    });
     let route_summaries: Vec<RouteSummary> = plan
         .routes
         .iter()
         .zip(&plan.vehicles)
-        .map(|(route, &v)| {
-            let (built, _) = RouteEvaluator::new(&customers, &dm, &vehicles[v]).build_route(route);
+        .enumerate()
+        .map(|(r, (route, &v))| {
+            let starts = together.as_ref().map(|all| &all[r][..]);
+            let (built, _) = RouteEvaluator::new(&customers, &dm, &vehicles[v])
+                .build_route_not_before(route, starts);
             let depot = vehicles[v].depot_id();
             let distance = route_distance_from(route, depot, &dm);
+            let priced = match starts {
+                Some(_) => distance + built.lateness_cost(),
+                None => priced_distance_from(route, depot, &dm, &customers),
+            };
             RouteSummary {
                 distance,
                 load: route_peak_load(route, &customers).into(),
-                cost: vehicles[v].route_cost(priced_distance_from(route, depot, &dm, &customers)),
+                cost: vehicles[v].route_cost(priced),
                 duration: built.total_duration(),
                 lateness: built.total_lateness(),
                 lateness_cost: built.lateness_cost(),
+                starts: built.visits().iter().map(|v| v.start_time).collect(),
                 workload: balance.map(|b| {
                     RouteFigures::of(route, &dm, &customers).workload(b.quantity, &vehicles[v])
                 }),
@@ -1678,6 +1736,55 @@ fn first_in_turn(
 /// round lowers the cost, so it ends sooner when no move gains.
 const MAX_DEPOT_ROUNDS: usize = 8;
 
+/// Refuses a request with links between customers that `method` or the rest of the request leaves no
+/// way to plan, so that no plan that ignores one is ever returned. Read from the request as given,
+/// whether or not a vehicle can take the customers.
+fn refuse_unsupported_links(
+    method: Method,
+    customers: &[InputCustomer],
+    vehicles: &[InputVehicle],
+    config: &InputConfig,
+) -> Result<(), ServiceError> {
+    if customers.iter().all(|c| c.links.is_empty()) {
+        return Ok(());
+    }
+    let refuse = |parameter: String, message: &str| {
+        Err(ServiceError::new(
+            Code::InvalidOption,
+            message.to_string(),
+            json!({ "parameter": parameter }),
+        ))
+    };
+    if method != Method::Alns {
+        return refuse(
+            "method".to_string(),
+            "links between customers (customers[].links) are planned by method \"alns\" only",
+        );
+    }
+    if let Some(at) = vehicles.iter().position(|v| v.rest.is_some()) {
+        return refuse(
+            format!("vehicles[{at}].break"),
+            "links between customers (customers[].links) are not planned for a vehicle with a \
+             break: where the break goes and when the vehicles meet depend on each other",
+        );
+    }
+    if let Some(at) = customers.iter().position(|c| c.delivery.is_some()) {
+        return refuse(
+            format!("customers[{at}].delivery"),
+            "links between customers (customers[].links) are not planned beside pickup-delivery \
+             pairs",
+        );
+    }
+    if config.balance.is_some() {
+        return refuse(
+            "config.balance".to_string(),
+            "links between customers (customers[].links) are not planned with config.balance; \
+             leave it out",
+        );
+    }
+    Ok(())
+}
+
 /// Refuses a request with pickup-delivery pairs that `method` or the fleet cannot plan yet, so that
 /// what is not planned is said, not planned wrongly or quietly differently.
 ///
@@ -1831,6 +1938,13 @@ pub(crate) enum PlanViolation {
     /// `pickup` and its `delivery` are not on one route: on two routes, or one is on a route and
     /// the other is unassigned or on none.
     PairSplit { pickup: i64, delivery: i64 },
+    /// No start times keep the link `customer` states to `linked`: their routes wait for each
+    /// other, or the way between them is longer than the link allows. Every link is tried in the
+    /// order given, and the rest of the plan is judged without those reported.
+    LinkBroken { customer: i64, linked: i64 },
+    /// One of `customer` and `linked`, which a link ties together, is on a route and the other is
+    /// not.
+    LinkSplit { customer: i64, linked: i64 },
     /// The route visits an id that is no customer of the request.
     UnknownCustomer { route: usize, customer: i64 },
     /// `customer` is visited a second time, on `route`.
@@ -1905,6 +2019,14 @@ impl PlanViolation {
             Self::PairSplit {
                 pickup: 0,
                 delivery: 0,
+            },
+            Self::LinkBroken {
+                customer: 0,
+                linked: 0,
+            },
+            Self::LinkSplit {
+                customer: 0,
+                linked: 0,
             },
             Self::UnknownCustomer {
                 route: 0,
@@ -1984,6 +2106,7 @@ pub(crate) fn check(
 
     let method = Method::parse(method)?;
     refuse_unread_settings(method, config)?;
+    refuse_unsupported_links(method, input_customers, input_vehicles, config)?;
     require_depots(depots)?;
     let max_routes = config
         .max_vehicles
@@ -2063,23 +2186,55 @@ pub(crate) fn check(
         })
     };
 
-    let mut plan = Solution::new();
-    let mut actual_total = Some(0.0);
-    let mut actual_cost = Some(0.0);
-    let mut actual_equity = Some(0.0_f64);
-    for (r, ids) in solution.routes.iter().enumerate() {
-        let vehicle = solution
+    let vehicle_of = |r: usize| -> usize {
+        solution
             .route_vehicles
             .as_ref()
             .map_or(0, |v| v[r])
             .try_into()
-            .unwrap_or(usize::MAX);
+            .unwrap_or(usize::MAX)
+    };
+    let routes: Vec<Vec<usize>> = solution
+        .routes
+        .iter()
+        .map(|ids| ids.iter().map(|&id| internal(id)).collect())
+        .collect();
+    // Routes that wait for each other are timed together, those that can be timed at all: the
+    // checker times the same.
+    let mut together: Vec<Option<Vec<f64>>> = vec![None; routes.len()];
+    if has_links(&customers) {
+        let timed: Vec<usize> = (0..routes.len())
+            .filter(|&r| {
+                vehicle_of(r) < vehicles.len()
+                    && routes[r]
+                        .iter()
+                        .all(|&c| (depots.len()..customers.len()).contains(&c))
+            })
+            .collect();
+        let stops: Vec<(usize, &[usize])> = timed
+            .iter()
+            .map(|&r| (vehicles[vehicle_of(r)].depot_id(), &routes[r][..]))
+            .collect();
+        for (&r, starts) in timed
+            .iter()
+            .zip(linked_starts(&stops, &customers, &dm).starts)
+        {
+            together[r] = Some(starts);
+        }
+    }
+
+    let mut plan = Solution::new();
+    let mut actual_total = Some(0.0);
+    let mut actual_cost = Some(0.0);
+    let mut actual_equity = Some(0.0_f64);
+    for (r, internal_ids) in routes.into_iter().enumerate() {
+        let vehicle = vehicle_of(r);
         let mut route = Route::new(vehicle);
-        let internal_ids: Vec<usize> = ids.iter().map(|&id| internal(id)).collect();
         for &customer_id in &internal_ids {
             route.push_visit(Visit {
                 customer_id,
                 arrival_time: 0.0,
+                start_time: 0.0,
                 departure_time: 0.0,
                 load_after: 0,
             });
@@ -2093,8 +2248,15 @@ pub(crate) fn check(
             route.set_total_distance(d);
             // The lateness at soft windows is the route's own, like the distance: the plan reports
             // only a total cost, compared below.
-            let lateness = route_eval(&internal_ids, depot, &dm, &customers, &RouteLimits::NONE)
-                .map_or((0.0, 0.0), |e| (e.lateness, e.lateness_cost));
+            let lateness = match &together[r] {
+                Some(starts) => {
+                    let (built, _) = RouteEvaluator::new(&customers, &dm, &vehicles[vehicle])
+                        .build_route_not_before(&internal_ids, Some(starts));
+                    (built.total_lateness(), built.lateness_cost())
+                }
+                None => route_eval(&internal_ids, depot, &dm, &customers, &RouteLimits::NONE)
+                    .map_or((0.0, 0.0), |e| (e.lateness, e.lateness_cost)),
+            };
             route.set_lateness(lateness.0, lateness.1);
             actual_total = actual_total.map(|t| t + d);
             actual_cost = match (actual_cost, vehicles.get(vehicle)) {
@@ -2205,6 +2367,14 @@ pub(crate) fn check(
                     route: route_index,
                     pickup: caller(pickup_id),
                     delivery: caller(delivery_id),
+                },
+                ViolationType::LinkBroken { from_id, to_id } => PlanViolation::LinkBroken {
+                    customer: caller(from_id),
+                    linked: caller(to_id),
+                },
+                ViolationType::LinkSplit { from_id, to_id } => PlanViolation::LinkSplit {
+                    customer: caller(from_id),
+                    linked: caller(to_id),
                 },
                 ViolationType::PairSplit {
                     pickup_id,
@@ -2325,6 +2495,70 @@ struct ReadCustomer {
     customer: Customer,
     /// The position in the request of the customer this one is the pickup for, if it is one.
     delivery: Option<usize>,
+}
+
+/// For each customer (by position in the request), its links: the position of the customer each
+/// names, and the least and the most time between the starts (infinite: no bound). A link that
+/// names no customer or the customer itself is refused, and so are bounds no time lies between.
+#[allow(clippy::type_complexity)]
+fn read_links(
+    input: &[InputCustomer],
+    first_at: &std::collections::HashMap<usize, usize>,
+) -> Result<Vec<Vec<(usize, f64, f64)>>, ServiceError> {
+    let mut all = Vec::with_capacity(input.len());
+    for (position, customer) in input.iter().enumerate() {
+        let mut links = Vec::with_capacity(customer.links.len());
+        for (k, link) in customer.links.iter().enumerate() {
+            let at = format!("customers[{position}].links[{k}]");
+            let parameter = format!("{at}.customer");
+            let id: usize = whole_in(&parameter, link.customer, 0, usize::MAX as i128)?;
+            let refuse = |message: String| {
+                ServiceError::new(
+                    Code::InvalidOption,
+                    message,
+                    json!({ "parameter": parameter }),
+                )
+            };
+            let Some(&to) = first_at.get(&id) else {
+                return Err(refuse(format!(
+                    "customer {}: links[{k}] names {id}, which is not the id of any customer",
+                    customer.id
+                )));
+            };
+            if to == position {
+                return Err(refuse(format!(
+                    "customer {id}: a customer cannot be linked to itself"
+                )));
+            }
+            for (name, bound) in [("min", link.min), ("max", link.max)] {
+                if bound.is_some_and(|b| !b.is_finite()) {
+                    return Err(ServiceError::new(
+                        Code::ValueNotFinite,
+                        format!("{at}.{name} must be finite; leave it out for no bound"),
+                        json!({ "parameter": format!("{at}.{name}") }),
+                    ));
+                }
+            }
+            if let (Some(min), Some(max)) = (link.min, link.max) {
+                if max < min {
+                    let mut fields = json!({ "parameter": format!("{at}.max"), "got": max });
+                    Bounds::of(min..).insert_into(&mut fields);
+                    return Err(ServiceError::new(
+                        Code::ParameterOutOfRange,
+                        format!("{at}.max is {max}, below its min {min}"),
+                        fields,
+                    ));
+                }
+            }
+            links.push((
+                to,
+                link.min.unwrap_or(f64::NEG_INFINITY),
+                link.max.unwrap_or(f64::INFINITY),
+            ));
+        }
+        all.push(links);
+    }
+    Ok(all)
 }
 
 /// For each customer (by position in the request), the position of the customer it is the pickup
@@ -2511,6 +2745,7 @@ fn build_customers(
     }
 
     let deliveries = pair_deliveries(&read, &first_at)?;
+    let links = read_links(input_customers, &first_at)?;
 
     // A customer no vehicle takes is left out. A pair is judged whole: one vehicle has to take the
     // pickup's load and have the skills of both ends.
@@ -2524,6 +2759,20 @@ fn build_customers(
             let both = asked[pickup].union(asked[delivery]);
             seen[pickup] = some_vehicle_takes(read[pickup].demand, both);
             seen[delivery] = seen[pickup];
+        }
+    }
+    // Linked customers are served all or none: one no vehicle takes leaves out every one it is tied
+    // to, through others included.
+    let mut settled = false;
+    while !settled {
+        settled = true;
+        for (from, links) in links.iter().enumerate() {
+            for &(to, _, _) in links {
+                if seen[from] != seen[to] {
+                    (seen[from], seen[to]) = (false, false);
+                    settled = false;
+                }
+            }
         }
     }
     // Where each customer a solver sees is in the table: the depots, then those in the order given.
@@ -2548,11 +2797,17 @@ fn build_customers(
         let partner = |other: Option<usize>| other.and_then(|p| row_of[p]);
         id_map.push(r.id);
         positions.push(position);
-        customers.push(
-            r.customer
-                .placed(row, false)
-                .with_partner(partner(deliveries[position]), partner(pickup_of[position])),
-        );
+        let mut customer = r
+            .customer
+            .placed(row, false)
+            .with_partner(partner(deliveries[position]), partner(pickup_of[position]));
+        for &(to, min, max) in &links[position] {
+            let to = row_of[to].expect("linked customers are seen together");
+            customer = customer
+                .with_link(to, min, max)
+                .expect("the bounds are read");
+        }
+        customers.push(customer);
     }
 
     // The model adds loads in `i32`. Every route's load is part of the sum of
@@ -3787,6 +4042,69 @@ fn solve_alns(
     })
 }
 
+/// The plan of a problem whose customers are linked, over every depot and kind of vehicle at once: a
+/// first plan that tells how warm the search starts, and the search from there.
+fn plan_linked(
+    planning: &Planning,
+    customers: &[Customer],
+    dm: &DistanceMatrix,
+    fleet: &[VehicleType],
+) -> Result<Plan, ServiceError> {
+    let Planning {
+        method,
+        config: cfg,
+        max_vehicles,
+        ..
+    } = *planning;
+    let deadline = Deadline::start(time_limit(method, cfg)?);
+    let max_iterations = match cfg.max_iterations {
+        Some(n) => runner_count(method, "config.max_iterations", n, |n| {
+            AlnsConfig::default().with_max_iterations(n).validate()
+        })?,
+        None => ALNS_ITERATIONS,
+    };
+    let seed = seed(method, cfg)?;
+    let most = max_vehicles.unwrap_or(usize::MAX);
+    let search = |routes: &[Vec<usize>], kinds: &[usize], config: AlnsConfig| {
+        let config = match seed {
+            Some(seed) => config.with_seed(seed),
+            None => config,
+        };
+        let config = match deadline.remaining_ms() {
+            Some(ms) => config.with_time_limit_ms(ms.max(1)),
+            None => config,
+        };
+        linked_fleet(customers, dm, fleet, most, routes, kinds, &config)
+            .map_err(|e| settings_refused(method, e))
+    };
+    let first = search(&[], &[], AlnsConfig::default().with_max_iterations(1))?;
+    let legs: usize = first.routes.iter().map(|r| r.len() + 1).sum();
+    let distance: f64 = first
+        .routes
+        .iter()
+        .zip(&first.kinds)
+        .map(|(r, &k)| {
+            let vehicle = fleet[k].vehicle();
+            vehicle.route_cost(route_distance_from(r, vehicle.depot_id(), dm))
+        })
+        .sum();
+    let warm = alns_warmth(distance, legs);
+    let config = AlnsConfig::default()
+        .with_max_iterations(max_iterations)
+        .with_temperature(
+            warm,
+            alns_cooling_rate(max_iterations, ALNS_COOLING),
+            warm * ALNS_COOLING,
+        );
+    let found = search(&first.routes, &first.kinds, config)?;
+    Ok(Plan {
+        routes: found.routes,
+        vehicles: found.kinds,
+        method,
+        stop_reason: found.stop_reason,
+    })
+}
+
 /// The search over a fleet of several kinds, from `start`: every route has a kind of its own
 /// all along and is priced as that vehicle's.
 fn solve_mixed(
@@ -3948,7 +4266,7 @@ mod tests {
     /// has one), and the fields listed are the ones it serializes.
     #[test]
     fn the_code_catalog_covers_every_violation() {
-        let mut seen = [false; 19];
+        let mut seen = [false; 21];
         for v in PlanViolation::examples() {
             let i = match v {
                 PlanViolation::CapacityExceeded { .. } => 0,
@@ -3970,6 +4288,8 @@ mod tests {
                 PlanViolation::PairOrder { .. } => 16,
                 PlanViolation::PairSplit { .. } => 17,
                 PlanViolation::SkillMissing { .. } => 18,
+                PlanViolation::LinkBroken { .. } => 19,
+                PlanViolation::LinkSplit { .. } => 20,
             };
             assert!(!seen[i], "two examples of variant {i}");
             seen[i] = true;
@@ -9497,5 +9817,328 @@ mod skill_tests {
         assert_eq!(refused.fields["parameter"], "customers[].skills");
         assert_eq!(refused.fields["max"], 128.0);
         assert_eq!(refused.fields["got"], 129);
+    }
+}
+
+/// Visits tied in time (`customers[].links`), through the service.
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// A request as a caller writes it: the keys of `solve_vrp`'s problem.
+    struct Request {
+        depots: Vec<(f64, f64)>,
+        customers: Vec<InputCustomer>,
+        vehicles: Vec<InputVehicle>,
+        config: InputConfig,
+    }
+
+    impl Request {
+        fn new(request: Value) -> Self {
+            let read = |key: &str| request.get(key).cloned();
+            Self {
+                depots: match read("depots") {
+                    Some(d) => {
+                        depot_points(&serde_json::from_value::<Vec<InputDepot>>(d).expect("depots"))
+                    }
+                    None => vec![(0.0, 0.0)],
+                },
+                customers: serde_json::from_value(read("customers").expect("customers"))
+                    .expect("customers"),
+                vehicles: serde_json::from_value(read("vehicles").unwrap_or(json!([])))
+                    .expect("vehicles"),
+                config: serde_json::from_value(
+                    read("config").unwrap_or(json!({ "seed": 1, "max_iterations": 200 })),
+                )
+                .expect("config"),
+            }
+        }
+
+        fn problem(&self) -> ProblemInput<'_> {
+            ProblemInput {
+                depots: &self.depots,
+                customers: &self.customers,
+                vehicles: &self.vehicles,
+                distances: None,
+                durations: None,
+            }
+        }
+
+        fn solved(&self) -> VrpOutput {
+            solve(&self.problem(), "alns", &self.config).expect("a plan")
+        }
+
+        fn refused(&self, method: &str) -> ServiceError {
+            solve(&self.problem(), method, &self.config).expect_err("a refusal")
+        }
+
+        fn checked(&self, solution: Value) -> CheckOutput {
+            let solution = serde_json::from_value(solution).expect("a solution");
+            check(&self.problem(), "alns", &self.config, &solution).expect("a verdict")
+        }
+
+        /// The links hold on the starts reported, the starts are ones the routes can keep, and the
+        /// plan check agrees with the plan and its cost.
+        fn assert_kept(&self, out: &VrpOutput) {
+            let mut start = std::collections::HashMap::new();
+            for (route, summary) in out.routes.iter().zip(&out.route_summaries) {
+                assert_eq!(route.len(), summary.starts.len());
+                for (&id, &at) in route.iter().zip(&summary.starts) {
+                    start.insert(id as i128, at);
+                }
+            }
+            for c in &self.customers {
+                for link in &c.links {
+                    match (start.get(&c.id), start.get(&link.customer)) {
+                        (Some(from), Some(to)) => {
+                            let gap = to - from;
+                            assert!(link.min.is_none_or(|min| gap >= min - 1e-6), "{gap}");
+                            assert!(link.max.is_none_or(|max| gap <= max + 1e-6), "{gap}");
+                        }
+                        (None, None) => {}
+                        _ => panic!("customers {} and {} half served", c.id, link.customer),
+                    }
+                }
+            }
+            let of = |id: usize| {
+                let c = self.customers.iter().find(|c| c.id == id as i128);
+                c.expect("a customer of the request")
+            };
+            for ((route, summary), &v) in out
+                .routes
+                .iter()
+                .zip(&out.route_summaries)
+                .zip(&out.route_vehicles)
+            {
+                let depot = self
+                    .vehicles
+                    .get(v)
+                    .map_or(0, |v| v.depot.unwrap_or(0) as usize);
+                let (mut at, mut ready) = (self.depots[depot], 0.0);
+                for (&id, &start) in route.iter().zip(&summary.starts) {
+                    let c = of(id);
+                    ready += (c.x - at.0).hypot(c.y - at.1);
+                    assert!(start >= ready - 1e-6, "{id} at {start}, reached at {ready}");
+                    if let Some([opens, closes]) = c.time_window {
+                        assert!(start >= opens - 1e-6);
+                        assert!(c.lateness_penalty.is_some() || start <= closes + 1e-6);
+                    }
+                    (at, ready) = ((c.x, c.y), start + c.service_time);
+                }
+            }
+            let verdict = self.checked(json!({
+                "routes": out.routes, "route_vehicles": out.route_vehicles,
+                "unassigned": out.unassigned, "total_cost": out.total_cost,
+                "total_distance": out.total_distance,
+            }));
+            assert!(verdict.feasible, "{:?}", verdict.violations);
+        }
+    }
+
+    #[test]
+    fn two_vehicles_start_together_where_a_visit_takes_two() {
+        let request = Request::new(json!({
+            "customers": [
+                { "id": 1, "x": 50, "y": 0, "service_time": 5, "links": [{ "customer": 2, "min": 0, "max": 0 }] },
+                { "id": 2, "x": 50, "y": 0, "service_time": 5 },
+                { "id": 3, "x": 50, "y": 20, "service_time": 5 },
+            ],
+            "vehicles": [{ "count": 2 }],
+        }));
+        let out = request.solved();
+        assert!(out.unassigned.is_empty());
+        assert_eq!(out.routes.len(), 2);
+        request.assert_kept(&out);
+    }
+
+    #[test]
+    fn random_requests_are_planned_within_every_rule() {
+        let mut seed = 0x1234_5678_9ABC_DEF1_u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut late = 0;
+        for round in 0..40 {
+            let n = 12;
+            let customers: Vec<Value> = (1..=n)
+                .map(|id| {
+                    let mut c = json!({
+                        "id": id, "x": below(80), "y": below(80),
+                        "demand": below(4), "service_time": below(10),
+                    });
+                    if below(2) == 0 {
+                        let opens = below(150);
+                        c["time_window"] = json!([opens, opens + 30 + below(60)]);
+                        if below(2) == 0 {
+                            c["lateness_penalty"] = json!(2);
+                        }
+                    }
+                    if below(4) == 0 {
+                        c["skills"] = json!(["lift"]);
+                    }
+                    if below(3) == 0 {
+                        let other = 1 + (id + below(n - 1)) % n;
+                        c["links"] = match below(3) {
+                            0 => json!([{ "customer": other, "min": 0, "max": 0 }]),
+                            1 => json!([{ "customer": other, "min": 10, "max": 40 }]),
+                            _ => json!([{ "customer": other, "min": -15 }]),
+                        };
+                    }
+                    c
+                })
+                .collect();
+            let depots = [
+                json!([{ "x": 40, "y": 40 }]),
+                json!([{ "x": 0, "y": 0 }, { "x": 80, "y": 80 }]),
+            ];
+            let request = Request::new(json!({
+                "depots": depots[round % 2],
+                "customers": customers,
+                "vehicles": [
+                    { "capacity": 10, "count": 3, "skills": ["lift"], "max_duration": 400 },
+                    { "capacity": 8, "depot": round % 2, "cost_per_distance": 1.5, "fixed_cost": 20 },
+                ],
+                "config": { "seed": round, "max_iterations": 60, "max_vehicles": 5 },
+            }));
+            let out = request.solved();
+            request.assert_kept(&out);
+            late += usize::from(out.route_summaries.iter().any(|r| r.lateness > 0.0));
+        }
+        assert!(
+            late > 0,
+            "no plan was late: the price of waiting is not exercised"
+        );
+    }
+
+    #[test]
+    fn customers_tied_to_one_no_vehicle_can_serve_are_left_out_with_it() {
+        let request = Request::new(json!({
+            "customers": [
+                { "id": 1, "x": 10, "y": 0, "links": [{ "customer": 2, "min": 0 }] },
+                { "id": 2, "x": 20, "y": 0, "links": [{ "customer": 3, "min": 0 }] },
+                { "id": 3, "x": 30, "y": 0, "skills": ["crane"] },
+                { "id": 4, "x": 40, "y": 0 },
+            ],
+            "vehicles": [{}],
+        }));
+        let out = request.solved();
+        assert_eq!(out.routes, [[4]]);
+        assert_eq!(out.unassigned, [1, 2, 3]);
+        request.assert_kept(&out);
+    }
+
+    #[test]
+    fn a_plan_that_breaks_or_splits_a_link_is_told_which() {
+        let request = Request::new(json!({
+            "customers": [
+                { "id": 1, "x": 10, "y": 0, "links": [{ "customer": 4, "min": 0, "max": 0 }] },
+                { "id": 2, "x": 20, "y": 0, "links": [{ "customer": 3, "min": 0, "max": 0 }] },
+                { "id": 3, "x": 10, "y": 0 },
+                { "id": 4, "x": 20, "y": 0 },
+            ],
+        }));
+        let crossed = request.checked(json!({ "routes": [[1, 2], [3, 4]] }));
+        assert_eq!(
+            crossed.violations,
+            [PlanViolation::LinkBroken {
+                customer: 2,
+                linked: 3
+            }]
+        );
+        let half = request.checked(json!({ "routes": [[1, 2], [4]], "unassigned": [3] }));
+        assert_eq!(
+            half.violations,
+            [PlanViolation::LinkSplit {
+                customer: 2,
+                linked: 3
+            }]
+        );
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_one_is_refused_by_where_it_is_given() {
+        let with = |link: Value| {
+            Request::new(json!({ "customers": [
+                { "id": 1, "x": 1, "y": 0, "links": [{ "customer": 2, "min": 0 }, link] },
+                { "id": 2, "x": 2, "y": 0 },
+            ] }))
+            .refused("alns")
+        };
+        let ghost = with(json!({ "customer": 9 }));
+        assert_eq!(ghost.code(), "invalid_option");
+        assert_eq!(ghost.fields["parameter"], "customers[0].links[1].customer");
+        let own = with(json!({ "customer": 1 }));
+        assert_eq!(own.fields["parameter"], "customers[0].links[1].customer");
+        let empty = with(json!({ "customer": 2, "min": 5, "max": 4 }));
+        assert_eq!(empty.code(), "parameter_out_of_range");
+        assert_eq!(empty.fields["parameter"], "customers[0].links[1].max");
+        assert_eq!(
+            (&empty.fields["min"], &empty.fields["got"]),
+            (&json!(5.0), &json!(4.0))
+        );
+    }
+
+    #[test]
+    fn what_is_not_planned_with_links_is_refused() {
+        let linked = json!([
+            { "id": 1, "x": 1, "y": 0, "links": [{ "customer": 2, "min": 0 }] },
+            { "id": 2, "x": 2, "y": 0 },
+        ]);
+        let plain = Request::new(json!({ "customers": linked, "config": {} }));
+        for method in ["nn", "savings", "ga"] {
+            let e = plain.refused(method);
+            assert_eq!(
+                (e.code(), &e.fields["parameter"]),
+                ("invalid_option", &json!("method"))
+            );
+        }
+        let rest = Request::new(json!({
+            "customers": linked,
+            "vehicles": [{}, { "break": { "earliest": 1, "latest": 2, "duration": 1 } }],
+        }));
+        assert_eq!(
+            rest.refused("alns").fields["parameter"],
+            "vehicles[1].break"
+        );
+        let balance = Request::new(json!({
+            "customers": linked,
+            "config": { "balance": { "quantity": "distance", "weight": 1 } },
+        }));
+        assert_eq!(
+            balance.refused("alns").fields["parameter"],
+            "config.balance"
+        );
+        let paired = Request::new(json!({ "customers": [
+            { "id": 1, "x": 1, "y": 0, "links": [{ "customer": 2, "min": 0 }] },
+            { "id": 2, "x": 2, "y": 0 },
+            { "id": 3, "x": 3, "y": 0, "delivery": 4 },
+            { "id": 4, "x": 4, "y": 0 },
+        ] }));
+        assert_eq!(
+            paired.refused("alns").fields["parameter"],
+            "customers[2].delivery"
+        );
+    }
+
+    #[test]
+    fn a_time_limit_ends_the_search() {
+        let customers: Vec<Value> = (1..=60)
+            .map(|id| {
+                json!({ "id": id, "x": (id * 37) % 101, "y": (id * 53) % 97, "demand": 1,
+                        "links": if id % 3 == 0 { json!([{ "customer": id - 1, "min": 0, "max": 0 }]) } else { json!([]) } })
+            })
+            .collect();
+        let request = Request::new(json!({
+            "customers": customers,
+            "vehicles": [{ "capacity": 8 }],
+            "config": { "seed": 1, "max_iterations": 100_000_000, "time_limit_ms": 100 },
+        }));
+        let out = request.solved();
+        assert_eq!(out.stop_reason, StopReason::TimeLimit);
+        request.assert_kept(&out);
     }
 }

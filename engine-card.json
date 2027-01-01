@@ -45,7 +45,7 @@
   "operations": [
     {
       "id": "solve_vrp",
-      "summary": "Routes from a depot, or from several depots with each vehicle starting from its own, that serve the customers within each vehicle's capacity, skills, time windows, max_distance and max_duration, minimizing total cost, by the chosen method (nn, savings, ga or alns), optionally with at most max_vehicles routes; a customer with a delivery is a pickup whose delivery rides the same route after it, the load counted along the route (nn, savings and alns only); customers no route can take come back as unassigned, and the plan says per route its distance, load, cost and duration and why the method stopped.",
+      "summary": "Routes from a depot, or from several depots with each vehicle starting from its own, that serve the customers within each vehicle's capacity, skills, time windows, max_distance and max_duration, minimizing total cost, by the chosen method (nn, savings, ga or alns), optionally with at most max_vehicles routes; a customer with a delivery is a pickup whose delivery rides the same route after it, the load counted along the route (nn, savings and alns only); customers may tie the starts of their visits, on one route or on two that wait for each other (alns only); customers no route can take come back as unassigned, and the plan says per route its distance, load, cost and duration and why the method stopped.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/solve_vrp.input",
         "arguments": ["problem"],
@@ -140,6 +140,14 @@
             "method": "150 seeded random requests with each method (counts, time windows, several depots) and 40 small ones enumerated",
             "tolerance": "exact (skills); 1e-9 (lower bound)",
             "test": "src/service.rs::skill_tests::alns_finds_the_cheapest_plan_of_small_problems"
+          },
+          {
+            "claim": "Where the starts of visits are tied, alns returns only plans whose links hold on the starts it reports, and on five customers, two kinds of vehicle and up to three links the better of two seeds is the cheapest plan.",
+            "reference_kind": "literature",
+            "reference": "the definition of the constraint (Bredstrom & Ronnqvist, Combined vehicle routing and scheduling with temporal precedence and synchronization constraints, 2008), and enumeration of every plan (the optimum by definition)",
+            "method": "40 seeded random requests of twelve customers with skills, windows and two depots, and 24 small ones enumerated",
+            "tolerance": "1e-6",
+            "test": "src/alns/linked.rs::tests::small_problems_are_solved_as_trying_every_plan_solves_them"
           }
         ],
         "limits": [
@@ -153,7 +161,7 @@
     },
     {
       "id": "check_vrp_solution",
-      "summary": "Whether a plan keeps every rule of its problem, read as solve_vrp reads it: each customer served exactly once or reported unassigned, the vehicle of each route and the depot it starts from, the fleet size, capacity (the highest load along a route with pickup-delivery pairs), a pickup and its delivery on one route in that order, the skills each customer asks of its vehicle, time windows, route limits and the reported distance and cost; lists every rule broken.",
+      "summary": "Whether a plan keeps every rule of its problem, read as solve_vrp reads it: each customer served exactly once or reported unassigned, the vehicle of each route and the depot it starts from, the fleet size, capacity (the highest load along a route with pickup-delivery pairs), a pickup and its delivery on one route in that order, the skills each customer asks of its vehicle, the links between the starts of visits with the routes timed together, time windows, route limits and the reported distance and cost; lists every rule broken.",
       "input": {
         "schema": "schemas/wasm.schema.json#/$defs/check_vrp_solution.input",
         "arguments": ["problem", "solution"],

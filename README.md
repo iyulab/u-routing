@@ -15,6 +15,7 @@ TSP, CVRP, and VRPTW variants.
 - **Evaluation** — Route feasibility checking (capacity, skills, time windows, max distance/duration)
 - **Constructive heuristics** — Nearest Neighbor (O(n²)), Clarke-Wright Savings (O(n² log n))
 - **Pickups and deliveries** — pairs that ride one route, pickup first, within the capacity at every stop: construction, savings with pair relocation, an ALNS that places a pair as one unit, and a plan checker that names a split or reversed pair
+- **Visits tied in time** — two visits that start together, or one a given time after the other, on different routes that wait for each other: an ALNS over the clock of the whole plan, and a plan checker that names a link no start times keep
 - **Time windows** — time-window Nearest Neighbor, Solomon (1987) I1 insertion, a time-window split for the GA, and every local-search move, savings merge and ALNS insertion gated on the windows
 - **Local search** — Intra-route 2-opt (Croes 1958), or-opt, 3-opt; inter-route Relocate (Or 1976) and 2-opt* (exchange of route tails, Potvin & Rousseau 1995) — all of them window-aware
 - **Genetic algorithm** — Prins (2004) hybrid GA: giant tour + split DP, a population seeded with the savings, sweep and (with time windows) Solomon I1 solutions, OX crossover, and mutation followed by local search (relocate, 2-opt*, 2-opt, or-opt) written back into the tour
@@ -491,6 +492,43 @@ customers move between kinds as far as the skills allow, and gives the best plan
 kinds may be told apart by the skills (skills that the same kinds have count once); more is
 `parameter_out_of_range`, `parameter: "customers[].skills"`.
 
+**Visits that wait for each other: `customers[].links`.** A link says when another visit starts relative to
+this one: `{ customer, min, max }` keeps the start at `customer` at least `min` and at most `max` after the
+start here. `min: 0, max: 0` starts the two together -- two people who lift together are two customers at one
+place; `min: 20, max: 40` has the second come 20 to 40 later; a negative `min` lets it come before; a bound
+left out is none. The two may be on different routes, whose vehicles then wait for each other, and a
+wait counts as waiting does: it delays the stops after it, and a visit that starts past the `due` of a soft window
+because its partner was late is late. Customers tied together, through others included, are served all or
+none. `route_summaries[].starts` gives the start of every stop.
+
+```js
+import { solve_vrp } from '@iyulab/u-routing';
+
+// One job for two people at (50, 0), and one job for one person on each side of it.
+const { routes, route_summaries } = solve_vrp({
+  depots: [{ x: 0, y: 0 }],
+  customers: [
+    { id: 1, x: 50, y: 0, service_time: 5, links: [{ customer: 2, min: 0, max: 0 }] },
+    { id: 2, x: 50, y: 0, service_time: 5 },
+    { id: 3, x: 50, y: 20, service_time: 5 },
+    { id: 4, x: 50, y: -20, service_time: 5 },
+  ],
+  vehicles: [{ count: 2 }],
+  method: 'alns',
+  config: { seed: 1 },
+});
+const start = {};
+routes.forEach((route, i) => route.forEach((id, k) => { start[id] = route_summaries[i].starts[k]; }));
+if (start[1] !== start[2]) throw new Error('not together');
+```
+
+Links are planned by `"alns"`, over every depot and kind of vehicle at once (`config.max_vehicles` included);
+the other methods refuse them (`invalid_option`, `parameter: "method"`), and so are refused a vehicle with a
+`break`, a customer with a `delivery` and `config.balance` in the same request. `check_vrp_solution` times the
+routes of a plan together and reports a link that no start times keep -- the routes wait for each other in a
+circle, or the way between the two visits is longer than it allows -- as `link_broken`, and a link with one
+end unserved as `link_split`.
+
 **Several depots: `depots`, `vehicles[].depot`.** `depots` lists the depots (at least one) and
 a vehicle starts from, and returns to, the one its `depot` names -- an index into `depots`
 (default 0; out of range is `parameter_out_of_range` with `parameter: "depot"` and the vehicle's
@@ -713,8 +751,8 @@ exposes them as `ErrorCode`, `Parameter`, `Index` and `Details`.
   "routes": [[1, 3, 5], [2, 4]],
   "route_vehicles": [0, 0],
   "route_summaries": [
-    { "distance": 25.5, "load": 14, "cost": 25.5, "duration": 25.5, "lateness": 0, "lateness_cost": 0, "workload": null },
-    { "distance": 17.0, "load": 9, "cost": 17.0, "duration": 17.0, "lateness": 0, "lateness_cost": 0, "workload": null }
+    { "distance": 25.5, "load": 14, "cost": 25.5, "duration": 25.5, "lateness": 0, "lateness_cost": 0, "starts": [5.0, 11.2, 18.4], "workload": null },
+    { "distance": 17.0, "load": 9, "cost": 17.0, "duration": 17.0, "lateness": 0, "lateness_cost": 0, "starts": [6.5, 10.1], "workload": null }
   ],
   "total_distance": 42.5,
   "total_cost": 42.5,
@@ -748,7 +786,7 @@ route with its vehicle's `fixed_cost` and `cost_per_distance` (equal to
 leaving at time 0, with one unit of distance one unit of time, plus waiting for time
 windows to open and service times (equal to `distance` for a route with neither) —
 its `lateness` (the time it is late at customers with a soft window) and `lateness_cost` (what that
-costs, in units of distance; both `0` without a soft window) and, with `config.balance`, its `workload` (what `quantity` counts; `null` without a balance).
+costs, in units of distance; both `0` without a soft window), its `starts` (when the service of each stop starts, in the order of the route) and, with `config.balance`, its `workload` (what `quantity` counts; `null` without a balance).
 `total_distance` is the sum of the `distance`s and `total_cost` of the `cost`s; `equity` is the
 largest `workload` and `objective` is `total_cost` + `weight` × `equity` (both `null` without a
 balance).
@@ -801,6 +839,8 @@ request and plan name them):
 | `skill_missing` | `route`, `customer`, `vehicle`, `skills` | The customer asks for `skills` that the route's vehicle does not have |
 | `pair_order` | `route`, `pickup`, `delivery` | The route visits the delivery before its pickup |
 | `pair_split` | `pickup`, `delivery` | The pickup and its delivery are not on one route: on two routes, or one is unassigned or on none |
+| `link_broken` | `customer`, `linked` | No start times keep the link `customer` states to `linked`: their routes wait for each other, or the way between them is longer than the link allows. Links are tried in the order given, and the rest of the plan is judged without those reported |
+| `link_split` | `customer`, `linked` | One of two customers tied by a link is on a route and the other is not |
 | `unknown_customer` | `route`, `customer` | The route visits an id no customer has |
 | `customer_visited_twice` | `route`, `customer` | The customer is visited a second time, on this route |
 | `customer_missing` | `customer` | The customer is on no route and not in `unassigned` |

@@ -163,6 +163,18 @@ public sealed class RoutingClient : IDisposable
             if (c.Delivery is { } delivery)
                 customer["delivery"] = delivery;
             Put(customer, "skills", c.Skills);
+            if (c.Links is { } links)
+            {
+                var all = new JsonArray();
+                foreach (var (link, k) in links.Select((link, k) => (link, k)))
+                {
+                    var bound = new JsonObject { ["customer"] = link.Customer };
+                    Put(bound, "min", link.Min, $"{at}.links[{k}].min");
+                    Put(bound, "max", link.Max, $"{at}.links[{k}].max");
+                    all.Add((JsonNode)bound);
+                }
+                customer["links"] = all;
+            }
             customers.Add((JsonNode)customer);
         }
 

@@ -131,6 +131,7 @@ impl<'a> RouteEvaluator<'a> {
             route.push_visit(Visit {
                 customer_id: cid,
                 arrival_time: arrival,
+                start_time: service_start,
                 departure_time: departure,
                 load_after: current_load,
             });

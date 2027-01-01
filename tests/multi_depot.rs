@@ -268,6 +268,7 @@ fn every_way_to_measure_a_route_agrees_with_the_definition_from_any_depot() {
                 route.push_visit(Visit {
                     customer_id: id,
                     arrival_time: 0.0,
+                    start_time: 0.0,
                     departure_time: 0.0,
                     load_after: 0,
                 });

@@ -296,19 +296,17 @@ fn exported() -> Vec<String> {
 fn solve_vrp() -> Value {
     json!({
         "customers": [
-            { "id": 1, "x": 1.0, "y": 2.0, "demand": 1.0, "service_time": 1.0, "time_window": [0.0, 100.0] },
+            { "id": 1, "x": 1.0, "y": 2.0, "demand": 1.0, "service_time": 1.0, "time_window": [0.0, 100.0],
+              "links": [{ "customer": 2, "min": 0.0, "max": 50.0 }] },
             { "id": 2, "x": 3.0, "y": 1.0, "demand": 2.0, "service_time": 1.0, "time_window": [0.0, 100.0] }
         ],
         "vehicles": [{ "capacity": 10.0, "max_distance": 1000.0, "max_duration": 1000.0 }],
         "depots": [{ "x": 0.0, "y": 0.0 }],
-        // `ga`, with the settings it reads: a setting the method does not read
-        // is refused, and the keys of `config` are measured from the refusal of
-        // an unknown one, which lists them all.
-        "method": "ga",
-        "config": {
-            "population_size": 4, "max_generations": 2, "stagnation_limit": 1, "mutation_rate": 0.1, "elite_ratio": 0.25,
-            "seed": 1, "max_vehicles": 2
-        }
+        // `alns`, the method that plans links, with the settings it reads: a
+        // setting the method does not read is refused, and the keys of `config`
+        // are measured from the refusal of an unknown one, which lists them all.
+        "method": "alns",
+        "config": { "max_iterations": 20, "seed": 1, "max_vehicles": 2 }
     })
 }
 

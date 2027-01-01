@@ -18,24 +18,26 @@ public class RequestContractTests
     /// <summary>Places of a request the client does not write, each with why.</summary>
     private static readonly Dictionary<string, string> NotWritten = [];
 
-    private static Vehicle Vehicle() =>
+    private static Vehicle Vehicle(bool rest = true) =>
         new(Capacity: 30, MaxDistance: 1000, MaxDuration: 1000, FixedCost: 50, CostPerDistance: 2, Count: 2,
-            Break: new(Earliest: 100, Latest: 300, Duration: 10), Depot: 0, Skills: ["lift", "cold"]);
+            Break: rest ? new(Earliest: 100, Latest: 300, Duration: 10) : null, Depot: 0, Skills: ["lift", "cold"]);
 
     private static VrpRequest Full(RoutingMethod method) => new([new(0, 0)],
         [
-            new Customer(1, 10, 5, Demand: 10, ServiceTime: 1, TimeWindow: new(0, 500), Skills: ["lift"]),
+            // Links are planned by the large neighbourhood search only, without pairs and breaks.
+            new Customer(1, 10, 5, Demand: 10, ServiceTime: 1, TimeWindow: new(0, 500), Skills: ["lift"],
+                Links: method == RoutingMethod.Alns ? [new(2, Min: -50, Max: 50)] : null),
             new Customer(2, -4, 8, Demand: 15, ServiceTime: 1, TimeWindow: new(0, 500)),
             // A pair (customer 3 is loaded for customer 4) under the methods that plan pairs; the
-            // genetic algorithm refuses them.
+            // genetic algorithm refuses them, and so does a request with links.
             new Customer(3, 6, -9, Demand: 20, ServiceTime: 2, TimeWindow: new(0, 500), LatenessPenalty: 1.5,
-                Delivery: method == RoutingMethod.Genetic ? null : 4),
-            new Customer(4, -7, -6, Demand: method == RoutingMethod.Genetic ? 5 : 0, ServiceTime: 2),
+                Delivery: method is RoutingMethod.Genetic or RoutingMethod.Alns ? null : 4),
+            new Customer(4, -7, -6, Demand: method is RoutingMethod.Genetic or RoutingMethod.Alns ? 5 : 0, ServiceTime: 2),
         ])
     {
         Vehicles = method == RoutingMethod.NearestNeighbor
             ? [Vehicle(), Vehicle()]
-            : [Vehicle()],
+            : [Vehicle(rest: method != RoutingMethod.Alns)],
         Method = method,
         // One method plans with an explicit matrix (the coordinates' distances, rounded up), so
         // the key is written; the others read the coordinates.

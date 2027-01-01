@@ -305,6 +305,7 @@ mod tests {
         r1.push_visit(Visit {
             customer_id: 1,
             arrival_time: 0.0,
+            start_time: 0.0,
             departure_time: 0.0,
             load_after: 10,
         });
@@ -314,12 +315,14 @@ mod tests {
         r2.push_visit(Visit {
             customer_id: 2,
             arrival_time: 0.0,
+            start_time: 0.0,
             departure_time: 0.0,
             load_after: 5,
         });
         r2.push_visit(Visit {
             customer_id: 3,
             arrival_time: 0.0,
+            start_time: 0.0,
             departure_time: 0.0,
             load_after: 15,
         });

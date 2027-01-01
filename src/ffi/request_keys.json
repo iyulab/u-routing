@@ -31,6 +31,15 @@
                   "demand": {},
                   "id": {},
                   "lateness_penalty": {},
+                  "links": {
+                    "items": {
+                      "properties": {
+                        "customer": {},
+                        "max": {},
+                        "min": {}
+                      }
+                    }
+                  },
                   "service_time": {},
                   "skills": {},
                   "time_window": {},
@@ -114,6 +123,15 @@
               "demand": {},
               "id": {},
               "lateness_penalty": {},
+              "links": {
+                "items": {
+                  "properties": {
+                    "customer": {},
+                    "max": {},
+                    "min": {}
+                  }
+                }
+              },
               "service_time": {},
               "skills": {},
               "time_window": {},

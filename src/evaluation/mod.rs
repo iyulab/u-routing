@@ -2,7 +2,7 @@
 
 mod check;
 mod evaluator;
-mod links;
+pub(crate) mod links;
 mod schedule;
 
 pub use check::{check_solution, Fleet};

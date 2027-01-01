@@ -306,6 +306,7 @@ mod tests {
                     .map(|(i, &id)| (id, i.checked_sub(1).map(|p| r[p])))
             })
             .collect();
+        #[allow(clippy::too_many_arguments)]
         fn go(
             at: usize,
             start: &mut Vec<f64>,
