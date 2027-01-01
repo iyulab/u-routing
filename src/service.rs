@@ -790,6 +790,16 @@ impl InputConfig {
         shared.time_limit_ms = Some((limit / parts as i128).max(1));
         Some(shared)
     }
+
+    /// This config for one of `parts` ALNS runs that share the iterations of one (at least 1 each).
+    /// A number the method would refuse stays as it is, for the method to refuse.
+    fn with_iteration_share(mut self, parts: usize) -> InputConfig {
+        let whole = self.max_iterations.unwrap_or(ALNS_ITERATIONS as i128);
+        if whole > 0 {
+            self.max_iterations = Some((whole / parts as i128).max(1));
+        }
+        self
+    }
 }
 
 /// The method a request names when it names none.
@@ -1304,7 +1314,9 @@ fn plan_one_depot(
     // by route (see `assign_fleet`). Which kind to plan with decides how good the
     // plan can be, so each kind that can carry the largest customer gets a turn
     // and the best plan stands -- never worse than the best one kind alone. ALNS
-    // goes on from there with a kind of its own for every route (`solve_mixed`).
+    // goes on from there with a kind of its own for every route (`solve_mixed`),
+    // so its turns are only a start: one kind stands for all that carry the same
+    // within the same limits, and the turns share the iterations of one search.
     //
     // Where a customer asks for a skill that not every kind has, no one kind can plan them all:
     // the kinds then plan in turn, each the customers left that it may visit, and the kind that
@@ -1325,7 +1337,12 @@ fn plan_one_depot(
         (true, Method::Genetic) => vec![first_in_turn(customers, dm, fleet, vehicles)],
         (true, _) => distinct_kinds(fleet),
         (false, m) if fleet.len() > 1 && m != Method::NearestNeighbor => {
-            planning_kinds(fleet, customers)
+            let kinds = planning_kinds(fleet, customers);
+            if mixed {
+                one_of_each_shape(&kinds, vehicles)
+            } else {
+                kinds
+            }
         }
         _ => vec![planning_vehicle(vehicles)],
     };
@@ -1338,7 +1355,17 @@ fn plan_one_depot(
         (true, false) => fleet.len(),
         (false, _) => templates.len() * if mixed { MIXED_START_PARTS } else { 1 },
     };
-    let shared = (parts > 1).then(|| config.with_time_share(parts)).flatten();
+    // However many plans there are to start from, they leave the search nine tenths of the time.
+    let starting =
+        Deadline::start(time_limit(method, whole)?.map(|ms| ms / MIXED_START_PARTS as u64));
+    let mut shared = (parts > 1).then(|| config.with_time_share(parts)).flatten();
+    if mixed && templates.len() > 1 {
+        shared = Some(
+            shared
+                .unwrap_or_else(|| config.clone())
+                .with_iteration_share(templates.len()),
+        );
+    }
     let config = shared.as_ref().unwrap_or(config);
     let mut chosen: Option<(Plan, usize, f64)> = None;
     // The one-pass methods are greedy, and what greed does with a soft window is no better than
@@ -1354,12 +1381,25 @@ fn plan_one_depot(
             .map(Customer::without_lateness_penalty)
             .collect()
     });
-    let mut sets: Vec<&[Customer]> = vec![customers];
-    sets.extend(hardened.as_deref());
-    let attempts: Vec<(usize, &[Customer])> = templates
-        .iter()
-        .flat_map(|&planner| sets.iter().map(move |&set| (planner, set)))
-        .collect();
+    // Where the plan only starts the search over the mixed fleet, the hard windows do: savings
+    // with soft ones makes more and smaller routes, and bringing them down to the vehicles there
+    // are takes most of the time. The problem as given is planned when they leave someone out.
+    let sets: Vec<&[Customer]> = match &hardened {
+        Some(hard) if mixed => vec![hard, customers],
+        Some(hard) => vec![customers, hard],
+        None => vec![customers],
+    };
+    let attempts: Vec<(usize, &[Customer])> = if mixed {
+        // Every planner with one set before any with the next.
+        sets.iter()
+            .flat_map(|&set| templates.iter().map(move |&planner| (planner, set)))
+            .collect()
+    } else {
+        templates
+            .iter()
+            .flat_map(|&planner| sets.iter().map(move |&set| (planner, set)))
+            .collect()
+    };
     let consider = |plan: Plan, chosen: &mut Option<(Plan, usize, f64)>| {
         // Every method ends on the same objective: moves between its routes
         // while they lower cost + weight × the busiest route.
@@ -1405,7 +1445,13 @@ fn plan_one_depot(
             *chosen = Some((plan, served, cost));
         }
     };
-    for (planner, set) in attempts {
+    for (turn, (planner, set)) in attempts.into_iter().enumerate() {
+        let all_served = |(_, served, _): &(Plan, usize, f64)| *served + 1 == customers.len();
+        let enough = starting.passed() && chosen.is_some()
+            || turn == templates.len() && chosen.as_ref().is_some_and(all_served);
+        if mixed && enough {
+            break;
+        }
         let with_kind = |set: &[Customer], dm: &DistanceMatrix, kind: usize| match planned_by {
             Method::NearestNeighbor => Ok(solve_nn(set, dm, fleet)),
             Method::Savings => Ok(solve_savings(set, dm, &vehicles[kind], kind)),
@@ -3526,6 +3572,26 @@ fn planning_kinds(fleet: &[VehicleType], customers: &[Customer]) -> Vec<usize> {
     kinds
 }
 
+/// Of each group of `kinds` that carry the same within the same limits, the one a route costs
+/// least to open with.
+fn one_of_each_shape(kinds: &[usize], vehicles: &[Vehicle]) -> Vec<usize> {
+    let mut chosen: Vec<usize> = Vec::new();
+    for &k in kinds {
+        let v = &vehicles[k];
+        let same = chosen.iter_mut().find(|j| {
+            let u = &vehicles[**j];
+            (u.capacity(), u.max_distance(), u.max_duration())
+                == (v.capacity(), v.max_distance(), v.max_duration())
+        });
+        match same {
+            Some(j) if v.fixed_cost_in_distance() < vehicles[*j].fixed_cost_in_distance() => *j = k,
+            Some(_) => {}
+            None => chosen.push(k),
+        }
+    }
+    chosen
+}
+
 /// Cuts `route`, in its order, into pieces that `vehicle` carries: each piece
 /// takes customers until the next would overload it, ask for a skill it has not
 /// or break its limits and time windows. A piece of one customer may still be more than the
@@ -5191,6 +5257,37 @@ mod tests {
                 assert!(summary.load <= capacity, "{method}: route {route}");
             }
         }
+    }
+
+    /// Kinds that carry the same within the same limits start the search as one, the one cheapest to
+    /// open a route with.
+    #[test]
+    fn kinds_of_one_shape_start_the_search_as_one() {
+        let van = |id, capacity, fixed| Vehicle::new(id, capacity).with_fixed_cost(fixed);
+        let vehicles = [
+            van(0, 10, 5.0),
+            van(1, 20, 9.0),
+            van(2, 10, 3.0),
+            van(3, 10, 3.0),
+            van(4, 10, 1.0).with_max_distance(50.0),
+        ];
+        assert_eq!(one_of_each_shape(&[0, 1, 2, 3, 4], &vehicles), [2, 1, 4]);
+        assert_eq!(one_of_each_shape(&[1, 3], &vehicles), [1, 3]);
+    }
+
+    /// Plans that only start the mixed search share the iterations of one search.
+    #[test]
+    fn starts_share_the_iterations_of_one_search() {
+        let of = |n| InputConfig {
+            max_iterations: n,
+            ..InputConfig::default()
+        };
+        let share = |n, parts| of(n).with_iteration_share(parts).max_iterations;
+        assert_eq!(share(Some(200), 4), Some(50));
+        assert_eq!(share(Some(3), 30), Some(1));
+        assert_eq!(share(None, 2), Some(ALNS_ITERATIONS as i128 / 2));
+        // What the method refuses is still there to refuse.
+        assert_eq!(share(Some(0), 4), Some(0));
     }
 
     /// ALNS over a mixed fleet keeps every rule a customer, a vehicle or the request can state,

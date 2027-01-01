@@ -26,8 +26,8 @@
 
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{
-    effective_cost, has_pairs, has_soft_windows, has_time_windows, load_change,
-    route_checks_needed, route_feasible, route_peak_load, RouteLimits,
+    effective_cost, has_pairs, has_soft_windows, has_time_windows, in_pair, load_change,
+    route_checks_needed, route_feasible, route_peak_load, RouteLimits, Run,
 };
 use crate::models::{Customer, SkillSet, Vehicle};
 
@@ -193,6 +193,21 @@ pub(crate) fn cheapest_position(
         if !value.is_finite() {
             return None;
         }
+        let whole = limits.rest.is_some()
+            || in_pair(&customers[customer_id])
+            || route.iter().any(|&c| in_pair(&customers[c]));
+        if !whole {
+            return cheapest_soft_position(
+                route,
+                value,
+                limits,
+                customer_id,
+                distances,
+                customers,
+                bound,
+                skip,
+            );
+        }
         for pos in 0..=route.len() {
             if skip() {
                 continue;
@@ -236,6 +251,52 @@ pub(crate) fn cheapest_position(
         }
     }
     best_pos.map(|pos| (pos, best_cost))
+}
+
+/// [`cheapest_position`] where lateness is priced, for a route of `value` without pairs or a break:
+/// what stands before the position is driven once for all of them, and a position is left as soon
+/// as the way so far costs what the cheapest one does. It answers what evaluating every position
+/// whole answers, to the bit.
+#[allow(clippy::too_many_arguments)]
+fn cheapest_soft_position(
+    route: &[usize],
+    value: f64,
+    limits: &RouteLimits,
+    customer_id: usize,
+    distances: &DistanceMatrix,
+    customers: &[Customer],
+    bound: f64,
+    mut skip: impl FnMut() -> bool,
+) -> Option<(usize, f64)> {
+    let depot = 0;
+    let mut best = None;
+    let mut best_cost = bound;
+    let mut before = Run::from(depot);
+    for pos in 0..=route.len() {
+        if !skip() {
+            let mut run = before;
+            let arrives = run.visit(customer_id, distances, customers, limits)
+                && route[pos..].iter().all(|&c| {
+                    run.priced_distance() - value < best_cost
+                        && run.visit(c, distances, customers, limits)
+                });
+            if arrives {
+                if let Some(whole) = run.end(depot, distances, limits) {
+                    let cost = whole.priced_distance() - value;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best = Some((pos, cost));
+                    }
+                }
+            }
+        }
+        if let Some(&next) = route.get(pos) {
+            if !before.visit(next, distances, customers, limits) {
+                return None;
+            }
+        }
+    }
+    best
 }
 
 /// The cheapest placement of the pickup-delivery pair (`pickup`, `delivery`) across `routes`, as
@@ -448,6 +509,10 @@ pub struct LimitedPlan {
     pub unserved: Vec<usize>,
 }
 
+/// Where a unit goes: the route, the positions of the customer (or the pickup) and of the delivery,
+/// and what it costs.
+type Place = (usize, usize, usize, f64);
+
 /// Brings `routes` down to at most `max_routes`.
 ///
 /// While there are too many routes, the one with the smallest load (then the
@@ -514,48 +579,66 @@ pub fn limit_routes(
         vehicles.remove(victim);
         let mut units = units_of(&pending, customers);
 
+        // The cheapest place of `unit` in any route, or in route `only`.
+        let place = |routes: &[Vec<usize>], unit: Unit, only: Option<usize>| -> Option<Place> {
+            let first = only.unwrap_or(0);
+            let routes = only.map_or(routes, |ri| &routes[ri..=ri]);
+            let capacity_of = |ri: usize| fleet[vehicles[first + ri]].capacity();
+            let limits_of = |ri: usize| RouteLimits::of(&fleet[vehicles[first + ri]]);
+            match unit {
+                Unit::One(cid) => {
+                    cheapest_insertion(routes, capacity_of, limits_of, cid, distances, customers)
+                        .map(|(ri, pos, cost)| (first + ri, pos, pos, cost))
+                }
+                Unit::Pair { pickup, delivery } => cheapest_pair_insertion(
+                    routes,
+                    capacity_of,
+                    limits_of,
+                    pickup,
+                    delivery,
+                    distances,
+                    customers,
+                )
+                .map(|(ri, i, j, cost)| (first + ri, i, j, cost)),
+            }
+        };
+        let mut places: Vec<Option<Place>> =
+            units.iter().map(|&u| place(&routes, u, None)).collect();
+
         // Cheapest insertion first -- a pair as one unit, the pickup before its delivery -- until
         // nothing pending fits anywhere.
-        loop {
-            let best = units
-                .iter()
-                .enumerate()
-                .filter_map(|(ui, &unit)| {
-                    let capacity_of = |ri: usize| fleet[vehicles[ri]].capacity();
-                    let limits_of = |ri: usize| RouteLimits::of(&fleet[vehicles[ri]]);
-                    match unit {
-                        Unit::One(cid) => cheapest_insertion(
-                            &routes,
-                            capacity_of,
-                            limits_of,
-                            cid,
-                            distances,
-                            customers,
-                        )
-                        .map(|(ri, pos, cost)| (ui, ri, pos, pos, cost)),
-                        Unit::Pair { pickup, delivery } => cheapest_pair_insertion(
-                            &routes,
-                            capacity_of,
-                            limits_of,
-                            pickup,
-                            delivery,
-                            distances,
-                            customers,
-                        )
-                        .map(|(ri, i, j, cost)| (ui, ri, i, j, cost)),
+        while let Some((ui, (ri, i, j, _))) = places
+            .iter()
+            .enumerate()
+            .filter_map(|(ui, p)| p.map(|p| (ui, p)))
+            .min_by(|a, b| a.1 .3.total_cmp(&b.1 .3))
+        {
+            places.remove(ui);
+            match units.remove(ui) {
+                Unit::One(cid) => routes[ri].insert(i, cid),
+                Unit::Pair { pickup, delivery } => {
+                    // The delivery first: `j` counts the route as it stands.
+                    routes[ri].insert(j, delivery);
+                    routes[ri].insert(i, pickup);
+                }
+            }
+            // One route changed: a unit whose cheapest place was elsewhere is asked about that
+            // route alone.
+            for (held, &unit) in places.iter_mut().zip(&units) {
+                match *held {
+                    Some((best, ..)) if best == ri => *held = place(&routes, unit, None),
+                    _ => {
+                        let here = place(&routes, unit, Some(ri));
+                        let ahead = here.is_some_and(|(_, _, _, cost)| {
+                            held.is_none_or(|(best, _, _, least)| {
+                                cost < least || (cost == least && ri < best)
+                            })
+                        });
+                        if ahead {
+                            *held = here;
+                        }
                     }
-                })
-                .min_by(|a, b| a.4.total_cmp(&b.4));
-            match best {
-                Some((ui, ri, i, j, _)) => match units.remove(ui) {
-                    Unit::One(cid) => routes[ri].insert(i, cid),
-                    Unit::Pair { pickup, delivery } => {
-                        // The delivery first: `j` counts the route as it stands.
-                        routes[ri].insert(j, delivery);
-                        routes[ri].insert(i, pickup);
-                    }
-                },
-                None => break,
+                }
             }
         }
         unserved.extend(units.into_iter().flat_map(Unit::customers));
@@ -673,6 +756,65 @@ mod tests {
     use crate::models::TimeWindow;
 
     /// The #301 report: six customers of demand 10 on a ring, vehicles of 20.
+    /// Driving the beginning of a route once for all positions finds the position, and the cost to
+    /// the bit, that evaluating every position whole finds.
+    #[test]
+    fn the_cheapest_soft_position_is_that_of_every_position_evaluated_whole() {
+        let mut state = 7u64;
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut found = 0;
+        for case in 0..400 {
+            let n = 2 + next(8) as usize;
+            let customers: Vec<Customer> = std::iter::once(Customer::depot(5.0, 5.0))
+                .chain((1..=n).map(|i| {
+                    let (x, y) = (next(100) as f64 / 10.0, next(100) as f64 / 10.0);
+                    let c = Customer::new(i, x, y, 1, next(3) as f64);
+                    let c = c.with_skills(SkillSet::from_bits(u128::from(next(9) == 0)));
+                    let open = next(40) as f64;
+                    let window = TimeWindow::new(open, open + next(20) as f64).expect("a window");
+                    match next(4) {
+                        0 => c,
+                        1 => c.with_time_window(window),
+                        _ => c
+                            .with_time_window(window)
+                            .with_lateness_penalty(0.5 + next(3) as f64)
+                            .expect("a penalty"),
+                    }
+                }))
+                .collect();
+            let dm = DistanceMatrix::from_customers(&customers);
+            let limits = RouteLimits {
+                max_duration: (next(3) == 0).then_some(60.0),
+                skills: (next(2) == 0).then_some(SkillSet::NONE),
+                ..RouteLimits::NONE
+            };
+            let route: Vec<usize> = (1..n).collect();
+            let value = effective_cost(&route, 0, &dm, &customers, &limits);
+            let bound = [f64::INFINITY, 6.0][case % 2];
+            let mut whole: Option<(usize, f64)> = None;
+            for pos in 0..=route.len() {
+                let cost = soft_insertion_cost(&route, value, pos, n, &dm, &customers, &limits);
+                if let Some(cost) = cost.filter(|&c| c < whole.map_or(bound, |w| w.1)) {
+                    whole = Some((pos, cost));
+                }
+            }
+            let whole = whole.filter(|_| value.is_finite());
+            let kind = InstanceKind {
+                soft: true,
+                constrained: true,
+            };
+            let got = cheapest_position(&route, &limits, kind, n, &dm, &customers, bound, || false);
+            assert_eq!(got, whole, "case {case}");
+            found += usize::from(got.is_some());
+        }
+        assert!(found > 50, "{found} routes take the customer");
+    }
+
     fn six_on_a_ring() -> (Vec<Customer>, DistanceMatrix) {
         let mut customers = vec![Customer::depot(0.0, 0.0)];
         for i in 1..=6 {
