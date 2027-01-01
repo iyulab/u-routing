@@ -21,6 +21,11 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
   bringing a plan down to `max_vehicles` prices again only the route that changed: the same plans, in about two thirds
   of the time on the instances above with one kind of vehicle.
 
+### Fixed
+
+- `"ga"` could run for minutes past `config.time_limit_ms` when a vehicle carries hundreds of customers with time
+  windows: Solomon's insertion, one of the constructions the population starts from, now stops with the limit.
+
 ## [0.32.0] - 2027-01-01
 
 The .NET client is `URouting` 0.29.0.

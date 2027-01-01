@@ -22,6 +22,8 @@
 //! Solomon, M.M. (1987). "Algorithms for the Vehicle Routing and Scheduling
 //! Problems with Time Window Constraints", *Operations Research* 35(2), 254-265.
 
+use u_metaheur::Deadline;
+
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{
     effective_cost, has_soft_windows, route_feasible, RouteEvaluator, RouteLimits,
@@ -66,9 +68,21 @@ pub fn solomon_i1(
     distances: &DistanceMatrix,
     vehicle: &Vehicle,
 ) -> Solution {
+    solomon_i1_within(customers, distances, vehicle, &Deadline::start(None))
+        .expect("a construction with no deadline completes")
+}
+
+/// [`solomon_i1`], or `None` when `deadline` passes first: on a route of hundreds of stops the
+/// construction takes minutes.
+pub(crate) fn solomon_i1_within(
+    customers: &[Customer],
+    distances: &DistanceMatrix,
+    vehicle: &Vehicle,
+    deadline: &Deadline,
+) -> Option<Solution> {
     let n = customers.len();
     if n <= 1 {
-        return Solution::new();
+        return Some(Solution::new());
     }
 
     let depot = vehicle.depot_id();
@@ -107,6 +121,9 @@ pub fn solomon_i1(
             let mut best_insert: Option<(usize, usize, f64)> = None; // (unrouted_idx, position, cost)
 
             for (ui, &cid) in unrouted.iter().enumerate() {
+                if deadline.passed() {
+                    return None;
+                }
                 // Check capacity
                 let current_load: i32 =
                     route_customers.iter().map(|&c| customers[c].demand()).sum();
@@ -130,6 +147,11 @@ pub fn solomon_i1(
                     // Distance cost
                     let mut cost = distances.get(prev, cid) + distances.get(cid, next)
                         - distances.get(prev, next);
+
+                    // The cost is read off three edges, the check drives the whole route.
+                    if !soft && best_insert.is_some_and(|b| cost >= b.2) {
+                        continue;
+                    }
 
                     // Check time window feasibility
                     let mut test_route = route_customers.clone();
@@ -166,7 +188,7 @@ pub fn solomon_i1(
     }
 
     solution.price(|_| vehicle);
-    solution
+    Some(solution)
 }
 
 /// Finds the index of the farthest customer from the depot.
@@ -188,6 +210,18 @@ fn farthest_from_depot(unrouted: &[usize], depot: usize, distances: &DistanceMat
 mod tests {
     use super::*;
     use crate::models::TimeWindow;
+
+    #[test]
+    fn a_passed_deadline_gives_no_solution() {
+        let customers = vec![
+            Customer::depot(0.0, 0.0),
+            Customer::new(1, 1.0, 0.0, 10, 2.0),
+            Customer::new(2, 2.0, 0.0, 10, 2.0),
+        ];
+        let dm = DistanceMatrix::from_customers(&customers);
+        let spent = Deadline::start(Some(0));
+        assert!(solomon_i1_within(&customers, &dm, &Vehicle::new(0, 100), &spent).is_none());
+    }
 
     #[test]
     fn test_solomon_all_one_route() {
