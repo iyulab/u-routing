@@ -42,6 +42,9 @@ mod finite_out;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+#[cfg(any(feature = "wasm", feature = "ffi"))]
+mod objects_only;
+
 #[cfg(all(test, feature = "wasm"))]
 mod engine_card;
 

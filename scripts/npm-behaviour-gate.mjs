@@ -78,6 +78,9 @@ ok(refused && refused.code === 'invalid_option' && refused.parameter === 'config
   ok(place('far') === 'malformed_input customers[0].x', 'a string coordinate: ' + place('far'))
   const routes = (entry) => at(() => m.check_vrp_solution(
     { depots: [depot], customers, vehicles: two, method: 'nn' }, { routes: [[entry]] }))
+  // An array is not read as an object whose fields come in order.
+  const listed = at(() => m.solve_vrp({ depots: [depot], customers: [[1, 10, 0]], vehicles: two, method: 'nn' }))
+  ok(listed.startsWith('malformed_input customers'), 'an array as a customer: ' + listed)
   ok(routes(NaN) === 'value_not_finite solution.routes[0]', 'a NaN visit: ' + routes(NaN))
   ok(routes('a') === 'malformed_input solution.routes[0]', 'a string visit: ' + routes('a'))
 }

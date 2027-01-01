@@ -192,7 +192,8 @@ fn from_json<T: serde::de::DeserializeOwned>(
     json: serde_json::Value,
     arg: Arg,
 ) -> Result<T, ServiceError> {
-    serde_path_to_error::deserialize(json).map_err(|e| service::malformed_at(arg, &e))
+    serde_path_to_error::deserialize(crate::objects_only::ObjectsOnly(json))
+        .map_err(|e| service::malformed_at(arg, &e))
 }
 
 // ============================================================================

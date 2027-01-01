@@ -8,6 +8,15 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+### Changed
+
+- Requires u-metaheur 0.23.
+
+### Fixed
+
+- Every binding: an array where an object belongs (`customers: [[1, 10, 0]]`) was read as the object's fields in order; it is refused
+  (`malformed_input`, at its position).
+
 ## [0.32.0] - 2027-01-01
 
 The .NET client is `URouting` 0.29.0.

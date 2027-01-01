@@ -232,14 +232,16 @@ pub unsafe extern "C" fn urouting_check_solution(
 /// refused as `request`.
 fn parse_request<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, ServiceError> {
     let mut deserializer = serde_json::Deserializer::from_str(json);
-    let input: T = serde_path_to_error::deserialize(&mut deserializer).map_err(|e| {
-        if e.inner().is_data() {
-            service::malformed_at(service::Arg::Request("request"), &e)
-        } else {
-            // Not JSON: there is no field to name.
-            ServiceError::malformed_input("request", format!("Invalid JSON: {}", e.inner()))
-        }
-    })?;
+    let input: T =
+        serde_path_to_error::deserialize(crate::objects_only::ObjectsOnly(&mut deserializer))
+            .map_err(|e| {
+                if e.inner().is_data() {
+                    service::malformed_at(service::Arg::Request("request"), &e)
+                } else {
+                    // Not JSON: there is no field to name.
+                    ServiceError::malformed_input("request", format!("Invalid JSON: {}", e.inner()))
+                }
+            })?;
     // Trailing characters after the value, as `serde_json::from_str` refuses.
     deserializer
         .end()
