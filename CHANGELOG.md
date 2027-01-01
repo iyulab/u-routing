@@ -8,6 +8,10 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ## [Unreleased]
 
+## [0.32.0] - 2027-01-01
+
+The .NET client is `URouting` 0.29.0.
+
 ### Added
 
 - `customers[].links` (.NET `Customer.Links`, `StartLink`): the start of another visit at least `min` and at most `max`
