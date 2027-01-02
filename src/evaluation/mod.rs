@@ -280,7 +280,7 @@ fn long_pairs_ordered(route: &[usize], customers: &[Customer]) -> bool {
 
 /// Whether `customer` is half of a pickup-delivery pair.
 #[inline]
-fn in_pair(customer: &Customer) -> bool {
+pub(crate) fn in_pair(customer: &Customer) -> bool {
     customer.delivery_index().is_some() || customer.pickup_index().is_some()
 }
 
@@ -432,52 +432,106 @@ pub fn route_eval(
             rest: s.rest,
         });
     }
-    let mut time = 0.0;
-    let mut distance = 0.0;
-    let mut lateness = 0.0;
-    let mut lateness_cost = 0.0;
-    let mut prev = depot;
+    let mut run = Run::from(depot);
     let mut paired = false;
     for &cid in route {
-        distance += distances.get(prev, cid);
-        let arrival = time + distances.travel_time(prev, cid);
-        let customer = &customers[cid];
-        if !limits.may_visit(customer) {
-            return None;
-        }
-        if !paired && in_pair(customer) {
+        if !paired && in_pair(&customers[cid]) {
             paired = true;
             if !pairs_ordered(route, customers) {
                 return None;
             }
         }
+        if !run.visit(cid, distances, customers, limits) {
+            return None;
+        }
+    }
+    if paired && !pair_load_fits(route, customers, limits) {
+        return None;
+    }
+    run.end(depot, distances, limits)
+}
+
+/// A route driven so far: where the vehicle is, when its service there ends, and what the way cost.
+/// [`route_eval`] drives a whole route with it; a search that tries many routes with the same
+/// beginning drives the beginning once. Pairs and breaks are not its business.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Run {
+    at: usize,
+    time: f64,
+    distance: f64,
+    lateness: f64,
+    lateness_cost: f64,
+}
+
+impl Run {
+    /// Leaves `depot` at time 0.
+    pub(crate) fn from(depot: usize) -> Self {
+        Self {
+            at: depot,
+            time: 0.0,
+            distance: 0.0,
+            lateness: 0.0,
+            lateness_cost: 0.0,
+        }
+    }
+
+    /// Goes on to `cid` and serves it; `false` when it asks for a skill the vehicle has not, or is
+    /// reached late at a hard window.
+    #[inline(always)]
+    pub(crate) fn visit(
+        &mut self,
+        cid: usize,
+        distances: &DistanceMatrix,
+        customers: &[Customer],
+        limits: &RouteLimits,
+    ) -> bool {
+        let customer = &customers[cid];
+        if !limits.may_visit(customer) {
+            return false;
+        }
+        self.distance += distances.get(self.at, cid);
+        let arrival = self.time + distances.travel_time(self.at, cid);
         let start = match customer.time_window() {
             Some(tw) => {
                 if tw.is_violated(arrival) {
-                    let penalty = customer.lateness_penalty()?;
+                    let Some(penalty) = customer.lateness_penalty() else {
+                        return false;
+                    };
                     let late = tw.lateness(arrival);
-                    lateness += late;
-                    lateness_cost += penalty * late;
+                    self.lateness += late;
+                    self.lateness_cost += penalty * late;
                 }
                 arrival + tw.waiting_time(arrival)
             }
             None => arrival,
         };
-        time = start + customer.service_duration();
-        prev = cid;
+        self.time = start + customer.service_duration();
+        self.at = cid;
+        true
     }
-    if paired && !pair_load_fits(route, customers, limits) {
-        return None;
+
+    /// The priced distance so far; no stop that follows lowers it.
+    pub(crate) fn priced_distance(&self) -> f64 {
+        self.distance + self.lateness_cost
     }
-    let distance = distance + distances.get(prev, depot);
-    let duration = time + distances.travel_time(prev, depot);
-    limits.allow(distance, duration).then_some(RouteEval {
-        distance,
-        duration,
-        lateness,
-        lateness_cost,
-        rest: None,
-    })
+
+    /// Returns to `depot`; `None` when the route then breaks a limit.
+    pub(crate) fn end(
+        self,
+        depot: usize,
+        distances: &DistanceMatrix,
+        limits: &RouteLimits,
+    ) -> Option<RouteEval> {
+        let distance = self.distance + distances.get(self.at, depot);
+        let duration = self.time + distances.travel_time(self.at, depot);
+        limits.allow(distance, duration).then_some(RouteEval {
+            distance,
+            duration,
+            lateness: self.lateness,
+            lateness_cost: self.lateness_cost,
+            rest: None,
+        })
+    }
 }
 
 #[cfg(test)]
