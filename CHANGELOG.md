@@ -10,10 +10,22 @@ Maintained from 0.2.4 onward; earlier entries list release dates only (see git h
 
 ### Changed
 
+- `"alns"` over many kinds of vehicle takes about a twentieth of the time it took when every vehicle is a kind of its
+  own (300 customers with soft windows, 30 vehicles, 200 iterations: 4.8 s to 0.2 s where the kinds differ in
+  `fixed_cost`, 5.0 s to 0.4 s where they differ in `skills`), for plans that cost the same within 0.3 % on average. The plans that
+  only start the search over the mixed fleet are fewer: kinds with the same capacity and limits start it as one, the
+  starts share `max_iterations` among them, and with `skills` they are made with the soft windows kept as hard ones
+  unless that leaves a customer out. With a time limit they take at most a tenth of it. A request with several kinds
+  may return another plan than before for the same seed.
+- Inserting a customer into a route with soft windows drives the beginning of the route once for every position, and
+  bringing a plan down to `max_vehicles` prices again only the route that changed: the same plans, in about two thirds
+  of the time on the instances above with one kind of vehicle.
 - Requires u-metaheur 0.23.
 
 ### Fixed
 
+- `"ga"` could run for minutes past `config.time_limit_ms` when a vehicle carries hundreds of customers with time
+  windows: Solomon's insertion, one of the constructions the population starts from, now stops with the limit.
 - Every binding: an array where an object belongs (`customers: [[1, 10, 0]]`) was read as the object's fields in order; it is refused
   (`malformed_input`, at its position).
 

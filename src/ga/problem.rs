@@ -22,7 +22,7 @@ use u_metaheur::ga::operators::{invert_mutation, order_crossover, swap_mutation}
 use u_metaheur::ga::GaProblem;
 use u_metaheur::Deadline;
 
-use crate::constructive::{clarke_wright_savings, solomon_i1, sweep};
+use crate::constructive::{clarke_wright_savings, solomon_i1_within, sweep};
 use crate::distance::DistanceMatrix;
 use crate::evaluation::{effective_cost, has_soft_windows, lateness_bound, RouteLimits};
 use crate::local_search::{minimize_routes, two_opt_improve};
@@ -213,14 +213,20 @@ impl GaProblem for RoutingGaProblem {
         }
         // Built one at a time, and only while the budget lasts (the first always is): on a
         // large instance a seed costs more than a short budget.
-        type Construct<'a> = Box<dyn Fn() -> Solution + 'a>;
+        type Construct<'a> = Box<dyn Fn() -> Option<Solution> + 'a>;
         let mut builders: Vec<Construct<'_>> = vec![
-            Box::new(|| clarke_wright_savings(&self.customers, &self.distances, &self.vehicle)),
-            Box::new(|| sweep(&self.customers, &self.distances, &self.vehicle)),
+            Box::new(|| {
+                Some(clarke_wright_savings(
+                    &self.customers,
+                    &self.distances,
+                    &self.vehicle,
+                ))
+            }),
+            Box::new(|| Some(sweep(&self.customers, &self.distances, &self.vehicle))),
         ];
         if self.time_windows {
             builders.push(Box::new(|| {
-                solomon_i1(&self.customers, &self.distances, &self.vehicle)
+                solomon_i1_within(&self.customers, &self.distances, &self.vehicle, deadline)
             }));
         }
         // The ejection pool's perturbation draws from its own stream: the
@@ -230,8 +236,8 @@ impl GaProblem for RoutingGaProblem {
             .iter()
             .enumerate()
             .take_while(|(i, _)| *i == 0 || !deadline.passed())
-            .map(|(_, build)| {
-                let s = &build();
+            .filter_map(|(_, build)| {
+                let s = &build()?;
                 let mut tour = self.tour_of(s);
                 if self.route_cost > 0.0 {
                     // With routes priced, the seeds start from as few routes as
@@ -250,13 +256,13 @@ impl GaProblem for RoutingGaProblem {
                     );
                     tour = concatenate(&routes, self.num_customers());
                 }
-                GiantTour::new(educate(
+                Some(GiantTour::new(educate(
                     &tour,
                     &self.customers,
                     &self.distances,
                     &self.vehicle,
                     deadline,
-                ))
+                )))
             })
             .collect()
     }

@@ -27,4 +27,5 @@ pub(crate) use nearest_neighbor::fleet_vehicle;
 pub use nearest_neighbor::nearest_neighbor;
 pub use nn_tw::nearest_neighbor_tw;
 pub use solomon_i1::solomon_i1;
+pub(crate) use solomon_i1::solomon_i1_within;
 pub use sweep::sweep;
